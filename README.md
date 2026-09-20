@@ -1,99 +1,184 @@
-﻿# TunnelViewerSDK 统一版
+﻿# TunnelViewerSDK
 
-> 本目录是 2026-09-01 将 `SDK.rar`、`SDK0831.rar`、`TunnelViewerSDK.rar` 三条历史分支重新合并后的统一维护版本。  
-> 合并冲突、兼容规则和首次回归重点请先看 **`MERGE_NOTES.md`** 与 **`VALIDATION_CHECKLIST.md`**。
+TunnelViewerSDK 是一个基于 **Qt Graphics View** 的连续影像浏览与通用标注 SDK，主要用于隧道/道路等长距离连续影像场景。
 
-## 原主干使用说明
+当前工程已经将数据库切片、普通单图和 ImagePack 三类数据源统一到同一套显示链路中，并提供连续布局、异步加载、缩略图/高清切换、缓存预取、坐标转换、标注管理和网格选择等通用能力。
 
-`TunnelViewerSDK` 是基于 Qt Graphics View 的连续影像浏览组件。它负责图片数据源加载、连续布局、缩放滚动、LOD、缓存和通用坐标转换，不负责公路病害类型、里程业务、数据库表、材质规则或报表。
+> 当前主要构建环境：**Windows x64 + Visual Studio 2015 / v140 + Qt 5.8.0**
 
-本文基于 2026-07-14 当前代码。项目层接入方式见仓库根目录 [README.md](../README.md)。
+---
 
-## 1. 当前职责
+## 1. SDK 职责
 
-SDK 当前负责：
+TunnelViewerSDK 负责：
 
-- 将切片、普通单图或当前 ImagePack（`.jph/.jpd`）图片包装为统一的 `AbstractTileSource`。
-- 按水平、垂直及反向布局连续排列 `TunnelSectionItem`。
-- 使用 `TiledGraphicsView` 提供滚动、缩放、定位和 scene 坐标。
-- 使用 `AsyncImageLoader` 异步加载缩略图和高清数据。
-- 提供图片局部坐标与全局 scene 坐标互转。
-- 提供通用标注管理和 `GridSelectionTool` 网格选择算法。
+- 连续影像布局与浏览；
+- 滚动、缩放、定位；
+- 缩略图与高清图按需加载；
+- 异步加载与缓存；
+- 数据库切片、普通图片、ImagePack 的统一显示；
+- 图片局部坐标与 Scene 全局坐标转换；
+- 通用标注 Item / Manager；
+- 网格点选、矩形选择、折线选择；
+- 亮度、对比度、锐化等显示调节；
+- 卷帘对比等通用视图能力。
 
-SDK 不负责：
+TunnelViewerSDK **不负责具体业务语义**，例如：
 
-- 工程编码器里程与真实桩号换算。
-- 2D/3D 里程差值和景观图联动。
-- `hnRoadDiseaseInfo`、病害表名、病害等级和病害弹窗。
-- 路面材质、标准、等级及跨材质校验。
-- 病害数据库增删改查。
+- 工程真实里程与业务桩号换算；
+- 公路病害类型、等级和扣分规则；
+- 业务数据库增删改查；
+- 路面材质、检测标准、报表；
+- 项目特有弹窗和业务流程。
 
-这些业务由 `hnApplication` 和 `hnRoadDataProcess` 的适配层承担。
+这些逻辑应由上层业务软件完成。
 
-## 2. 核心结构
+---
 
-```mermaid
-flowchart LR
-    A["业务图片列表/目录/ImagePack"] --> B["TunnelViewerController"]
-    B --> C["AbstractSourceFactory"]
-    C --> D["AbstractTileSource"]
-    D --> E["TunnelSectionItem"]
-    E --> F["TiledGraphicsView / QGraphicsScene"]
-    G["AsyncImageLoader"] --> E
-    F --> H["业务层 scene 标注"]
+## 2. 工程结构
+
+```text
+TunnelViewerSDK/
+├─ include/                    # 公共头文件
+│  ├─ AbstractSourceFactory.h
+│  ├─ AbstractTileSource.h
+│  ├─ DefectManager.h
+│  ├─ IDefectStorage.h
+│  ├─ ImagePackReader.h
+│  ├─ VirtualImageSequence.h
+│  ├─ WholeImageSourceFactory.h
+│  ├─ WholeImageTileSource.h
+│  ├─ items/
+│  └─ tools/
+│
+├─ src/                        # 主要实现
+│  ├─ TiledGraphicsView.*
+│  ├─ TunnelViewerController.*
+│  ├─ TunnelSectionItem.*
+│  ├─ AsyncImageLoader.*
+│  ├─ ImagePackReader.cpp
+│  ├─ VirtualImageSequence.cpp
+│  └─ GridSelectionTool.cpp
+│
+├─ third_party/
+│  └─ ImagePackSDK/            # ImagePack 公共头与示例
+│
+├─ docs/                       # 设计/调用说明
+├─ SDK.pro                     # qmake 工程
+├─ TunnelViewerSDK.sln         # Visual Studio 解决方案
+├─ TunnelViewerSDK.vcxproj
+├─ VALIDATION_CHECKLIST.md     # 回归检查清单
+└─ README.md
 ```
 
-| 类 | 主要职责 |
+---
+
+## 3. 核心结构
+
+```text
+业务层
+  │
+  ▼
+TunnelViewerController
+  │
+  ├─ 数据库切片
+  │      ▼
+  │  AbstractSourceFactory
+  │      ▼
+  │  AbstractTileSource
+  │
+  ├─ 普通图片
+  │      ▼
+  │  FileSequenceFrameSource
+  │
+  └─ ImagePack
+         ▼
+     PackSequenceFrameSource
+         ▼
+     ImagePackReader
+         ▼
+     ImagePack.dll
+
+普通图片 / ImagePack
+        │
+        └──────────────┐
+                       ▼
+              ISequenceFrameSource
+                       ▼
+              loadSequenceSource()
+                       ▼
+              TiledGraphicsView
+                       ▼
+      缩略图 / 高清图 / 缓存 / 预加载 / 绘制
+```
+
+普通图片与 ImagePack 只在数据读取入口不同。
+
+进入 `ISequenceFrameSource` 之后，两种模式共用相同的：
+
+- 连续布局；
+- 缩略图浏览；
+- 高清图按需加载；
+- 缓存和预取；
+- 滚动缩放；
+- 镜像；
+- 亮度、对比度、锐化；
+- 绘制逻辑。
+
+---
+
+## 4. 主要类
+
+| 类 | 作用 |
 | --- | --- |
-| `TunnelViewerController` | 加载目录、排好序的图片列表或 ImagePack；创建数据源并加入视图；清空当前路线。 |
-| `TiledGraphicsView` | 管理 scene、连续布局、滚动缩放、可见图片更新、坐标转换和视图锚点。 |
-| `TunnelSectionItem` | 表示一张连续图片/一个切片数据段，持有缩略图和当前加载块。 |
-| `AbstractSourceFactory` | 把目录项或图片路径创建成 `AbstractTileSource`。 |
-| `WholeImageSourceFactory` | 普通图片模式工厂，一张图片对应一个完整数据源。 |
-| `PackSequenceFrameSource` | 当前 ImagePack 序列读取源；只负责按需读取 JPEG，与单图共用后续显示链路。 |
-| `AsyncImageLoader` | 异步读取缩略图、普通图片、数据库切片和 Pack 图片。 |
-| `GridSelectionTool` | 根据物理网格执行点、矩形和折线选格。 |
-| `DefectManager` | SDK 通用标注管理；不应写入公路项目的数据库规则。 |
+| `TunnelViewerController` | 对外控制入口，负责加载数据库、普通图片或 ImagePack。 |
+| `TiledGraphicsView` | 连续影像 Scene/View 核心，负责布局、滚动、缩放、缓存调度和坐标转换。 |
+| `TunnelSectionItem` | 数据库切片/单段影像显示 Item。 |
+| `AsyncImageLoader` | 图片、缩略图和切片异步加载。 |
+| `VirtualImageSequence` | 普通单图与 ImagePack 共用的虚拟连续序列层。 |
+| `ImagePackReader` | 运行时动态加载 `ImagePack.dll` 并读取 Pack。 |
+| `AbstractSourceFactory` | 数据源工厂抽象。 |
+| `AbstractTileSource` | 数据库/切片数据源抽象。 |
+| `WholeImageSourceFactory` | 普通整图数据源工厂。 |
+| `DefectManager` | SDK 通用标注管理。 |
+| `GridSelectionTool` | 点、矩形、折线网格选择。 |
 
-## 3. 最小接入
+---
 
-### 3.1 普通图片列表
+## 5. 支持的数据源
 
-业务已经确定图片顺序时，应调用 `loadImages()`，避免 SDK 再扫描并猜测顺序。
+### 5.1 数据库切片
 
-```cpp
-#include "src/TiledGraphicsView.h"
-#include "src/TunnelViewerController.h"
-#include "WholeImageSourceFactory.h"
-
-auto* view = new TiledGraphicsView(parent);
-auto* controller = new TunnelViewerController(view, parent);
-
-controller->setSourceFactory(
-    new WholeImageSourceFactory(
-        LayoutOrientation::VerticalReverse,
-        50,
-        0,
-        horizontalMirrored,
-        verticalMirrored));
-
-controller->loadImages(imagePaths);
-```
-
-`hnRoadDataProcess` 当前使用 `VerticalReverse`：第一张图在 scene 底部，路线向上延伸。水平/垂直翻转在数据源创建时传入，每一张图使用相同设置。
-
-### 3.2 扫描目录
+通过：
 
 ```cpp
 controller->setSourceFactory(factory);
 controller->loadRoute(rootPath);
 ```
 
-扫描规则由 `AbstractSourceFactory::sourceFileFilters()` 和 `create()` 决定。
+加载。
 
-### 3.3 ImagePack（当前正式 V1.1.1）
+当前控制器会扫描工厂提供的文件过滤规则，并读取数据库中的尺寸、原图名以及可选真实里程信息。
 
-当前只支持正式命名：
+---
+
+### 5.2 普通图片列表
+
+业务层已经确定图片顺序时，建议直接传入图片列表：
+
+```cpp
+controller->loadImages(imagePaths);
+```
+
+普通图片通过 `FileSequenceFrameSource` 读取，然后进入统一虚拟序列显示链路。
+
+---
+
+### 5.3 ImagePack
+
+当前 TunnelViewerSDK 使用正式 ImagePack SDK 接口读取 Pack。
+
+正式文件命名：
 
 ```text
 img_<tag>.jph
@@ -102,208 +187,521 @@ img_<tag>_0002.jpd
 ...
 ```
 
-调用方式保持简单：
+示例：
+
+```text
+img_20260827134520.jph
+img_20260827134520_0001.jpd
+img_20260827134520_0002.jpd
+```
+
+加载方式：
 
 ```cpp
 PackRouteOptions options;
 options.orientation = LayoutOrientation::Vertical;
 options.scrollSpeed = 50;
 
-// 可以传只包含一个当前 Pack 的目录，也可以直接传 img_<tag>.jph。
-if (!controller->loadPackRoute("D:/data/current_pack", options)) {
-    // 处理索引缺失、目录存在多个 Pack、ImagePack.dll 缺失或包读取失败。
+if (!controller->loadPackRoute("D:/data/pack", options)) {
+    // 处理加载失败
 }
 ```
 
-Pack 与单图只在读取源不同：单图由 `FileSequenceFrameSource` 从文件解码，Pack 由
-`PackSequenceFrameSource` 通过当前 `ImagePack.dll` 读取 JPEG。之后两者统一进入
-`loadSequenceSource()`，缩略浏览、高清按需加载、缓存、预加载、滚动、亮度/对比度/锐化和绘制逻辑完全共用。
-
-旧 PackIndex、旧文件名、Pack 虚拟 URI、旧 `PackImageTileSource` 均已移除。
-详见 `CURRENT_IMAGEPACK.md`。
-
-### Visible original image names
-
-To get only the original images intersecting the current SDK viewport, without
-enumerating the complete loaded route:
+也可以直接传 `.jph`：
 
 ```cpp
-const QStringList visibleNames = controller->visibleImageFileNames();
+controller->loadPackRoute(
+    "D:/data/pack/img_20260827134520.jph",
+    options);
 ```
 
-For ordinary images and database tiles, entries are original file names such as
-`000001.jpg`. ImagePack does not retain source file names, so its entries are the
-stable Pack `sourceIndex` names.
+如果传入目录，则该目录中应只有一个符合规则的 `img_*.jph`。
 
-当前统一 SDK 已改为调用你提供的正式 ImagePack C API。正式文件命名为：
+如果存在多个 Pack，SDK 会返回失败，不会自动猜测应该打开哪一个。
+
+---
+
+## 6. ImagePack 运行方式
+
+TunnelViewerSDK 本身是静态库。
+
+`ImagePackReader` **不直接链接 `ImagePack.lib`**，而是通过 `QLibrary` 在运行时加载：
 
 ```text
-img_<tag>.jph
-img_<tag>_0001.jpd
-img_<tag>_0002.jpd
+ImagePack.dll
 ```
 
-`loadPackRoute()` 保持原函数名和参数类型，不修改软件版本号；传目录或直接传 `.jph` 都可以。索引不保存图片宽高，因此控制器仍只解码第一帧 JPEG 获取统一尺寸。
+因此业务软件不需要额外链接 `ImagePack.lib`，但最终 EXE 运行目录必须能够找到正确架构的：
 
-Pack 兼容层运行时加载 `ImagePack.dll`，不要求三个业务软件新增 `ImagePack.lib` 链接项；大包元数据使用 `ImagePack_GetImageList` 分页读取，减少启动阶段跨 DLL 调用次数。
+```text
+ImagePack.dll
+```
 
-## 4. 坐标模型
+当前代码使用 ImagePack C API，例如：
 
-SDK 中应区分三种坐标：
+```text
+ImagePack_Create
+ImagePack_OpenReader
+ImagePack_GetImageCount
+ImagePack_GetImageList
+ImagePack_GetJpegSize
+ImagePack_ReadJpeg
+ImagePack_Close
+ImagePack_Destroy
+```
 
-| 坐标 | 含义 | 典型 API |
-| --- | --- | --- |
-| viewport 坐标 | 鼠标相对 `TiledGraphicsView::viewport()` 的坐标 | `mapToScene()` / `mapFromScene()` |
-| scene 坐标 | 整条连续路线的全局图形坐标 | `QGraphicsScene`、`focusOnPosition()` |
-| 单图坐标 | 某张原始图片内的像素坐标 | `mapToGlobalScene()` / `GlobalSceneToMap()` |
+TunnelViewerSDK 只负责读取，不重复实现 ImagePack Writer 和二进制格式。
 
-单图点转换为 scene 点：
+---
+
+## 7. 构建环境
+
+当前 Visual Studio 工程配置为：
+
+```text
+Visual Studio 2015
+PlatformToolset = v140
+Windows SDK = 8.1
+Platform = x64
+Qt = 5.8.0
+```
+
+Qt 模块：
+
+```text
+Core
+Gui
+Widgets
+Concurrent
+Sql
+```
+
+C++ 标准：
+
+```text
+C++11
+```
+
+---
+
+## 8. OpenCV 依赖
+
+当前 `SDK.pro` 和 `TunnelViewerSDK.vcxproj` 实际引用的是：
+
+```text
+../3rd/opencv3.2.0/include
+../3rd/opencv3.2.0/lib
+```
+
+Release：
+
+```text
+opencv_world320.lib
+```
+
+Debug：
+
+```text
+opencv_world320d.lib
+```
+
+因此当前工程实际依赖 **OpenCV 3.2.0**，不是 OpenCV 4.8。
+
+如果你的主工程目录结构类似：
+
+```text
+ProjectRoot/
+├─ 3rd/
+│  └─ opencv3.2.0/
+└─ TunnelViewerSDK/
+```
+
+则可以直接使用现有相对路径。
+
+如果目录不同，需要修改：
+
+```text
+SDK.pro
+TunnelViewerSDK.vcxproj
+```
+
+中的 OpenCV include/lib 路径。
+
+---
+
+## 9. ImagePackSDK 本地依赖
+
+Git 仓库当前主要保留：
+
+```text
+third_party/ImagePackSDK/include/ImagePackApi.h
+third_party/ImagePackSDK/ImagePackSdkExample.cpp
+third_party/ImagePackSDK/README.md
+```
+
+Visual Studio 和 qmake 工程的 Post Build 仍会尝试从：
+
+```text
+third_party/ImagePackSDK/bin/x64/Debug/ImagePack.dll
+third_party/ImagePackSDK/bin/x64/Release/ImagePack.dll
+```
+
+复制 DLL。
+
+因此本地开发机需要准备对应的 ImagePack SDK 运行文件。
+
+建议目录：
+
+```text
+third_party/ImagePackSDK/
+├─ include/
+│  └─ ImagePackApi.h
+├─ bin/
+│  └─ x64/
+│     ├─ Debug/
+│     │  └─ ImagePack.dll
+│     └─ Release/
+│        └─ ImagePack.dll
+└─ ImagePackSdkExample.cpp
+```
+
+---
+
+## 10. Visual Studio 构建
+
+打开：
+
+```text
+TunnelViewerSDK.sln
+```
+
+选择：
+
+```text
+Debug | x64
+```
+
+或：
+
+```text
+Release | x64
+```
+
+工程类型：
+
+```text
+StaticLibrary
+```
+
+最终输出：
+
+```text
+TunnelViewerSDK.lib
+```
+
+并通过 Post Build 将对应的：
+
+```text
+ImagePack.dll
+```
+
+复制到输出目录。
+
+---
+
+## 11. qmake 构建
+
+qmake 工程入口：
+
+```text
+SDK.pro
+```
+
+主要配置：
+
+```text
+TEMPLATE = lib
+CONFIG += staticlib
+CONFIG += c++11
+QT += widgets concurrent sql
+```
+
+修改源文件或头文件后，需要同步维护：
+
+```text
+SDK.pro
+TunnelViewerSDK.vcxproj
+TunnelViewerSDK.vcxproj.filters
+```
+
+---
+
+## 12. 最小接入示例
+
+### 创建 View 与 Controller
 
 ```cpp
-QPointF scenePoint = view->mapToGlobalScene(imageName, localX, localY);
+auto* view = new TiledGraphicsView(parent);
+auto* controller = new TunnelViewerController(view, parent);
 ```
 
-scene 点反查图片和单图像素：
+### 普通图片
+
+```cpp
+controller->setSourceFactory(
+    new WholeImageSourceFactory(
+        LayoutOrientation::VerticalReverse,
+        50,
+        0,
+        false,
+        false));
+
+controller->loadImages(imagePaths);
+```
+
+### ImagePack
+
+```cpp
+PackRouteOptions options;
+options.orientation = LayoutOrientation::Vertical;
+options.scrollSpeed = 50;
+
+controller->loadPackRoute(packPath, options);
+```
+
+---
+
+## 13. 可见图片
+
+如果业务层只需要当前视口真正相交的图片名：
+
+```cpp
+QStringList names =
+    controller->visibleImageFileNames();
+```
+
+普通图片/数据库模式通常返回原始图片名称。
+
+ImagePack 本身不保存原文件名，因此 Pack 模式使用稳定的 `sourceIndex` 标识。
+
+---
+
+## 14. 坐标模型
+
+SDK 中需要区分：
+
+| 坐标 | 含义 |
+| --- | --- |
+| Viewport | 鼠标相对于 `TiledGraphicsView::viewport()` 的坐标。 |
+| Scene | 整条连续路线的全局图形坐标。 |
+| Image Local | 单张原始图片内部的像素坐标。 |
+
+单图坐标转 Scene：
+
+```cpp
+QPointF scenePoint =
+    view->mapToGlobalScene(imageName, localX, localY);
+```
+
+Scene 反查图片坐标：
 
 ```cpp
 QString imageName;
 int localX = 0;
 int localY = 0;
-bool ok = view->GlobalSceneToMap(scenePoint, imageName, localX, localY);
+
+bool ok = view->GlobalSceneToMap(
+    scenePoint,
+    imageName,
+    localX,
+    localY);
 ```
 
-重要约束：
+业务标注与里程换算建议始终基于稳定的图片 key 和 SDK 坐标 API，不要直接根据当前 Scene 排列位置自行推算。
 
-- `imageName` 必须能匹配 `TunnelSectionItem::getImageName()`。业务层应优先传 SDK 实际加载的完整路径或稳定 source key。
-- `mapToGlobalScene()` 当前以 `QPointF(0, 0)` 作为部分失败/兜底结果，调用方不能仅凭返回类型判断成功；调试时必须同时检查图片名是否存在于 `m_items`。
-- 图片名命中缓存 `m_imageItemCache` 只是一项优化。缓存为空不代表转换失败，首次调用会扫描 `m_items` 后再写入缓存。
-- `clear()` 或重新加载路线后，图片名查询缓存会被清空。
+---
 
-### 4.1 视图锚点
+## 15. 缓存与性能
 
-`TiledViewAnchor` 包含：
+SDK 使用受控滑动窗口，不会主动将整个长距离工程全部高清加载进内存。
 
-- `imageName`
-- `imageIndex`
-- `scenePos`
-- `imagePixelPos`
-- `valid`
+主要策略包括：
 
-应用层常用 `currentBottomAnchor()` 获取当前底部中心对应的图片和单图点，再换算业务里程。程序定位可使用：
+- 缩略图预加载；
+- 当前视口附近高清加载；
+- 快速滚动时缩小高清加载窗口；
+- 离开调度区域后释放高清资源；
+- 虚拟序列 Preview / Full Cache 分离；
+- 根据滚动方向动态调整 Prefetch；
+- 数据库图片使用有序布局索引减少全量扫描。
 
-- `scrollToSceneY(sceneY)`
-- `scrollToImagePixel(imageIndex, pixelY, anchorBottom)`
-- `scrollToImagePixel(imageName, pixelY, anchorBottom)`
-- `focusOnPosition(scenePos, targetScale)`
+遇到大工程内存或滚动性能问题时，应优先检查：
 
-## 5. 图片缓存与预加载
+```text
+预加载窗口
+缓存预算
+滚动速度
+图片尺寸
+磁盘 IO
+标注数量
+```
 
-缓存由两层组成：
+而不是简单提高全局缓存上限。
 
-| 位置 | 内容 |
-| --- | --- |
-| `AsyncImageLoader::m_thumbnailCache` | 全局缩略图缓存，当前上限约 500 MB。 |
-| `AsyncImageLoader::m_cache` | 数据库/切片高清共享缓存，当前上限约 1000 MB。 |
-| `TunnelSectionItem::m_loadedTiles` | 当前 item 已加载的高清块；普通整图模式主要保存在这里。 |
-| `TunnelSectionItem::m_thumbnail` | 当前 item 的缩略图兜底。 |
+---
 
-普通单图 `WholeImage` 模式不会再把同一张高清整图复制到全局 `m_cache`，而是保存在对应 item 的 `m_loadedTiles`。数据库切片仍使用全局高清缓存。
+## 16. 网格选择
 
-当前整图预加载策略：
+`GridSelectionTool` 只负责几何选格，不处理业务病害逻辑。
 
-- 缩略图窗口约为当前视口前后 3 屏。
-- 正常滚动时高清窗口约为前后 2 屏。
-- 快速滚动时高清窗口缩小，远离窗口的 item 调用 `unloadAll()`。
-- 高清未完成时由缩略图兜底，避免直接露出黑底。
+支持：
 
-这是受控滑动窗口，不是全工程图片常驻。调整内存时应先检查预加载窗口和 item 生命周期，不应直接把几十公里工程全量放入缓存。
+```text
+Point
+Rectangle
+Polyline
+```
 
-## 6. 视图交互
-
-SDK 默认支持方向键和 `W/A/S/D` 浏览、普通滚轮滚动、`Ctrl+滚轮` 缩放。业务层已有自己的快捷键体系时可关闭 SDK 键盘导航：
+典型调用：
 
 ```cpp
-view->setKeyboardNavigationEnabled(false);
+GridCell cell =
+    GridSelectionTool::cellForPoint(spec, point);
+
+QVector<GridCell> rectCells =
+    GridSelectionTool::selectByRect(
+        spec,
+        rect,
+        GridSelectionTool::FullyContained);
+
+QVector<GridCell> lineCells =
+    GridSelectionTool::selectByPolyline(
+        spec,
+        points);
 ```
 
-在当前公路项目中：
+业务层负责将这些网格映射到自己的病害、数据库和扣分逻辑。
 
-- `D` 保留为 SDK 向右浏览。
-- `R` 由业务层表示小框矩形选择模式。
-- `B` 由业务层表示小框折线选择模式。
-- 病害选择、提交和取消不属于 SDK 通用快捷键。
+---
 
-## 7. 网格选择
+## 17. 标注边界
 
-`GridSelectionTool` 只计算格子，不处理病害弹窗或数据库。
+SDK 中的：
 
-```cpp
-PhysicalGridSpec spec;
-spec.imageName = imageName;
-spec.imagePixelSize = QSize(imageWidth, imageHeight);
-spec.physicalSizeMeters = QSizeF(roadWidthMeters, imageLengthMeters);
-spec.cellSizeMeters = QSizeF(0.1, 0.1);
-
-GridCell cell = GridSelectionTool::cellForPoint(spec, point);
-QVector<GridCell> byRect = GridSelectionTool::selectByRect(
-    spec, rect, GridSelectionTool::FullyContained);
-QVector<GridCell> byLine = GridSelectionTool::selectByPolyline(spec, points);
+```text
+AnnotationData
+DefectData
+DefectManager
+DefectShapeItem
 ```
 
-推荐的应用层策略：
+属于通用标注能力。
 
-- R 模式绘制阶段只显示外接矩形，确认时再生成最终格子。
-- B 模式绘制阶段显示折线，确认时再做 supercover 补格。
-- 大片密集格子正式显示时使用外接矩形或合并后的路径。
-- 删除单格时根据鼠标的 `imageName + local pixel` 动态反查数据库格子，不要求 scene 中存在一个格子一个 item。
+业务唯一键可以作为不透明字符串或 `attributes` 数据传入 SDK，但 SDK 不应解析具体业务表名、病害类型或业务主键含义。
 
-## 8. 标注边界
+---
 
-SDK 的 `AnnotationData`、`DefectData` 和 `DefectManager` 是通用能力。业务唯一键应作为不透明值传入，例如 `表名#ID`；SDK 不应解析表名、病害类型或数据库主键。
+## 18. 常见问题
 
-`hnRoadDataProcess` 当前的正式病害并不直接使用 SDK 内建公路病害模型，而是由应用层 `hnSdkDiseaseGraphicsLayer` 把业务 path 加到同一个 `QGraphicsScene`。这是刻意的边界：SDK 提供 scene 和坐标，应用层负责病害语义。
-
-## 9. 常见问题
-
-### 图片能看到，但业务标注 path 为空
-
-按以下顺序检查：
-
-1. 数据结构是否有几何点。
-2. 几何点保存的图片 key/里程能否解析到 SDK 已加载的图片名。
-3. `mapToGlobalScene()` 是否真正命中 `m_items`，而不是返回 `(0,0)` 兜底。
-4. 四个点转换后是否仍构成非零宽高矩形。
-5. path 是否被应用层可见范围过滤。
-
-缓存为空通常不是根因。只有成功生成非空 path 后，应用层渲染缓存才会有内容。
-
-### 滚动时黑底
+### ImagePack 加载失败
 
 检查：
 
-- 图片源是否正确声明 `ImageSourceMode::WholeImage`。
-- 缩略图请求是否成功。
-- `updateVisibleTiles()` 是否被滚动事件调用。
-- item 是否在进入预加载窗口前被错误 `unloadAll()`。
-- 图片解码线程是否被大量病害 path 构建阻塞。
+1. 是否存在 `ImagePack.dll`；
+2. DLL 是否为 x64；
+3. `.jph` 文件名是否符合 `img_<tag>.jph`；
+4. 对应 `.jpd` 是否齐全；
+5. 传目录时是否存在多个 `img_*.jph`；
+6. DLL API 版本是否与当前 `ImagePackApi.h` 匹配。
 
-## 10. 构建
+### Visual Studio 编译找不到 OpenCV
 
-Visual Studio Debug x64：
+确认：
 
-```powershell
-& "C:\Program Files\Microsoft Visual Studio\2022\Professional\MSBuild\Current\Bin\MSBuild.exe" `
-  ..\hnRoadDataProcess.sln /t:TunnelViewerSDK `
-  /p:Configuration=Debug /p:Platform=x64 /m /v:minimal
+```text
+../3rd/opencv3.2.0/include
+../3rd/opencv3.2.0/lib
 ```
 
-Qt/qmake 工程入口为 `SDK.pro`。修改源文件后要同步维护 `SDK.pro`、`TunnelViewerSDK.vcxproj` 和 `.filters`。
+实际存在。
 
-## 11. 开发约束
+### 编译完成但运行提示找不到 ImagePack.dll
 
-- SDK 核心不引入 `hnProject`、`hnRoadDiseaseInfo`、成果库或路面材质规则。
-- 新数据源实现 `AbstractTileSource`，不要在 `TiledGraphicsView` 中硬编码项目文件格式。
-- 图片名/source key 必须稳定，坐标转换和标注关联都依赖它。
-- 复杂业务标注放到应用适配层，SDK 只提供通用 scene 能力。
-- 任何缓存优化都必须保留明确的失效时机：重新加载、翻转变化、几何增删改后清理。
-- 修改坐标公式时同时验证正向/反向布局、水平/垂直翻转和图片边界。
+将正确配置的：
+
+```text
+ImagePack.dll
+```
+
+复制到最终业务 EXE 目录。
+
+### 图片能显示但业务标注位置错误
+
+优先检查：
+
+```text
+图片 key
+mapToGlobalScene()
+GlobalSceneToMap()
+布局方向
+水平/垂直镜像
+业务里程换算
+```
+
+不要直接把缓存是否命中作为第一判断依据。
+
+---
+
+## 19. 回归验证
+
+统一 SDK 替换到业务软件后，建议至少检查：
+
+- Debug / Release x64 编译；
+- 数据库路线加载；
+- 普通整图加载；
+- ImagePack 加载；
+- 滚动与缩放；
+- 缩略图与高清切换；
+- 坐标转换；
+- 镜像；
+- 亮度/对比度/锐化；
+- 网格选择；
+- 标注加载与保存；
+- 卷帘对比；
+- 清空工程后重新加载；
+- 历史数据兼容。
+
+详细项目回归项见：
+
+```text
+VALIDATION_CHECKLIST.md
+```
+
+---
+
+## 20. 开发约束
+
+后续维护建议遵守：
+
+1. SDK 核心保持业务无关，不引入具体项目数据库和病害规则。
+2. 新数据源优先实现统一数据源接口，不在 `TiledGraphicsView` 中硬编码新文件格式。
+3. ImagePack 格式由 ImagePackSDK 负责，TunnelViewerSDK 不重复实现 Writer。
+4. 保持旧公开枚举和持久化结构兼容，避免破坏历史数据。
+5. 坐标相关修改必须同时验证正序、反序、水平、垂直以及镜像情况。
+6. 缓存优化必须有明确失效和释放时机。
+7. 新功能完成后同步更新 qmake / Visual Studio 工程文件和 README。
+
+---
+
+## 21. 文档
+
+当前建议长期保留：
+
+```text
+README.md
+VALIDATION_CHECKLIST.md
+docs/TunnelViewerSDK_优化报告与调用指南_收束版.docx
+third_party/ImagePackSDK/README.md
+```
+
+阶段性合并记录、静态检查日志和临时验证报告不建议长期保留在仓库根目录，相关历史可通过 Git Commit 追溯。
