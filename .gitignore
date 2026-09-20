@@ -1,0 +1,60 @@
+# =========================
+# Visual Studio
+# =========================
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.VC.db
+*.VC.VC.opendb
+
+# =========================
+# C++ / MSVC build output
+# =========================
+Debug/
+debug/
+Release/
+release/
+x64/
+x86/
+Win32/
+
+*.obj
+*.pch
+*.pdb
+*.ilk
+*.exp
+*.idb
+*.tlog
+*.lastbuildstate
+
+# =========================
+# Qt
+# =========================
+*.pro.user
+*.pro.user.*
+Makefile
+Makefile.Debug
+Makefile.Release
+moc_*
+qrc_*
+ui_*
+
+# Qt Creator / build
+build/
+build-*/
+CMakeFiles/
+CMakeCache.txt
+
+# =========================
+# Temporary / logs
+# =========================
+*.tmp
+*.temp
+*.bak
+*.log
+
+# Windows
+Thumbs.db
+Desktop.ini
