@@ -49,12 +49,14 @@ void hnLabelCheck::screenDefaults()
             path.lineTo(1000, 0);
         }
         if (shape == Shape_Polygon) path.addRect(-400, -200, 800, 400);
-        hnLabelItem item(path, QStringLiteral("248 裂缝 3.27 m"), shape, 248);
+        hnLabelItem item(path, QStringLiteral(u"248 裂缝 3.27 m"), shape, 248);
         item.setPen(QPen(Qt::white));
         item.m_elementType = Type_Disease;
         hnLabelItem restored(path, QString(), shape, 0);
         restored.fromData(item.toData());
         restored.setPen(item.pen());
+        // VS2015 下普通窄字面量可能被按本机代码页二次转换，核对还原后的中文。
+        QCOMPARE(restored.getName(), QStringLiteral(u"248 \u88c2\u7f1d 3.27 m"));
         QCOMPARE(restored.labelMinLod(), qreal(0));
         for (double dLod : {0.004, 0.0095, 0.01, 0.051})
         {
