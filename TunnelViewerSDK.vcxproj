@@ -77,9 +77,15 @@
     <TargetName Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">TunnelViewerSDK</TargetName>
     <IgnoreImportLibrary Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">true</IgnoreImportLibrary>
   </PropertyGroup>
+  <PropertyGroup>
+    <HnCvVersion Condition="'$(HnCvVersion)'=='' and Exists('..\ProductMode.props')">460</HnCvVersion>
+    <HnCvVersion Condition="'$(HnCvVersion)'==''">320</HnCvVersion>
+    <HnCvRoot Condition="'$(HnCvRoot)'=='' and '$(HnCvVersion)'=='460'">..\3rd\opencv4.6</HnCvRoot>
+    <HnCvRoot Condition="'$(HnCvRoot)'==''">..\3rd\opencv3.2.0</HnCvRoot>
+  </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <ClCompile>
-      <AdditionalIncludeDirectories>GeneratedFiles\$(ConfigurationName);GeneratedFiles;.;include;src;release;..\3rd\opencv3.2.0\include;third_party\ImagePackSDK\include;$(QTDIR)\include\QtSql;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>GeneratedFiles\$(ConfigurationName);GeneratedFiles;.;include;src;release;$(HnCvRoot)\include;third_party\ImagePackSDK\include;$(QTDIR)\include\QtSql;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <AdditionalOptions>/utf-8 -Zc:strictStrings -Zc:throwingNew -w34100 -w34189 -w44996 -w44456 -w44457 -w44458 %(AdditionalOptions)</AdditionalOptions>
       <AssemblerListingLocation>release\</AssemblerListingLocation>
       <BrowseInformation>false</BrowseInformation>
@@ -105,10 +111,10 @@
     <Lib>
       <OutputFile>$(OutDir)\TunnelViewerSDK.lib</OutputFile>
       <SuppressStartupBanner>true</SuppressStartupBanner>
-      <AdditionalLibraryDirectories>%(AdditionalLibraryDirectories);..\3rd\opencv3.2.0\lib</AdditionalLibraryDirectories>
-      <AdditionalDependencies>opencv_world320.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>%(AdditionalLibraryDirectories);$(HnCvRoot)\lib</AdditionalLibraryDirectories>
+      <AdditionalDependencies>opencv_world$(HnCvVersion).lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Lib>
-    <PostBuildEvent>
+    <PostBuildEvent Condition="Exists('$(ProjectDir)third_party\ImagePackSDK\bin\x64\$(Configuration)\ImagePack.dll')">
       <Command>copy /Y "$(ProjectDir)third_party\ImagePackSDK\bin\x64\Release\ImagePack.dll" "$(OutDir)ImagePack.dll"</Command>
     </PostBuildEvent>
     <Midl>
@@ -130,7 +136,7 @@
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <ClCompile>
-      <AdditionalIncludeDirectories>GeneratedFiles\$(ConfigurationName);GeneratedFiles;.;include;src;debug;..\3rd\opencv3.2.0\include;third_party\ImagePackSDK\include;$(QTDIR)\include\QtSql;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>GeneratedFiles\$(ConfigurationName);GeneratedFiles;.;include;src;debug;$(HnCvRoot)\include;third_party\ImagePackSDK\include;$(QTDIR)\include\QtSql;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <AdditionalOptions>/utf-8 -Zc:strictStrings -Zc:throwingNew -w34100 -w34189 -w44996 -w44456 -w44457 -w44458 %(AdditionalOptions)</AdditionalOptions>
       <AssemblerListingLocation>debug\</AssemblerListingLocation>
       <BrowseInformation>false</BrowseInformation>
@@ -152,10 +158,10 @@
     <Lib>
       <OutputFile>$(OutDir)\TunnelViewerSDK.lib</OutputFile>
       <SuppressStartupBanner>true</SuppressStartupBanner>
-      <AdditionalLibraryDirectories>%(AdditionalLibraryDirectories);..\3rd\opencv3.2.0\lib</AdditionalLibraryDirectories>
-      <AdditionalDependencies>opencv_world320d.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>%(AdditionalLibraryDirectories);$(HnCvRoot)\lib</AdditionalLibraryDirectories>
+      <AdditionalDependencies>opencv_world$(HnCvVersion)d.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Lib>
-    <PostBuildEvent>
+    <PostBuildEvent Condition="Exists('$(ProjectDir)third_party\ImagePackSDK\bin\x64\$(Configuration)\ImagePack.dll')">
       <Command>copy /Y "$(ProjectDir)third_party\ImagePackSDK\bin\x64\Debug\ImagePack.dll" "$(OutDir)ImagePack.dll"</Command>
     </PostBuildEvent>
     <Midl>
@@ -178,8 +184,13 @@
   <ItemGroup>
     <ClCompile Include="include\items\DefectShapeItem.cpp" />
     <ClCompile Include="src\AsyncImageLoader.cpp" />
+    <ClCompile Include="src\ThumbnailTileDatabase.cpp" />
+    <ClCompile Include="src\ThumbnailTilePreview.cpp" />
+    <ClCompile Include="src\ThumbnailPreviewCache.cpp" />
+    <ClCompile Include="src\ImageAcquisitionOverlay.cpp" />
     <ClCompile Include="src\GridSelectionTool.cpp" />
     <ClCompile Include="src\ImagePackReader.cpp" />
+    <ClInclude Include="src\hnRoadViewportWidget.h" />
     <ClInclude Include="src\hnTextureViewportWidget.h" />
     <ClCompile Include="src\hnTextureViewportWidget.cpp">
       <AdditionalIncludeDirectories>$(QtInstallDir)\include\QtGui\5.8.0;$(QtInstallDir)\include\QtGui\5.8.0\QtGui;$(QtInstallDir)\include\QtCore\5.8.0;$(QtInstallDir)\include\QtCore\5.8.0\QtCore;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
@@ -192,6 +203,12 @@
   <ItemGroup>
     <ClInclude Include="include\AbstractSourceFactory.h" />
     <ClInclude Include="include\AbstractTileSource.h" />
+    <ClInclude Include="include\LaneAlignment.h" />
+    <ClInclude Include="include\TileDatabaseGeometry.h" />
+    <ClInclude Include="include\ThumbnailTileDatabase.h" />
+    <ClInclude Include="src\ThumbnailTilePreview.h" />
+    <ClInclude Include="src\ThumbnailPreviewCache.h" />
+    <ClInclude Include="src\ImageAcquisitionOverlay.h" />
     <QtMoc Include="include\DefectManager.h" />
     <ClInclude Include="include\IDefectStorage.h" />
     <ClInclude Include="include\ImageDisplayAdjustments.h" />
@@ -233,4 +250,15 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <Import Project="$(QtMsBuild)\qt.targets" Condition="Exists('$(QtMsBuild)\qt.targets')" />
   <ImportGroup Label="ExtensionTargets" />
+  <ItemGroup>
+    <ClCompile Include="src\hnImageBrightnessAdjustment.cpp" />
+    <ClInclude Include="src\hnImageBrightnessAdjustment.h" />
+    <ClCompile Include="src\hnRoadBrowseCache.cpp" />
+    <ClCompile Include="src\RoadLoadTrace.cpp" />
+    <ClCompile Include="src\TileGeometryLoader.cpp" />
+    <ClInclude Include="src\TileGeometryLoader.h" />
+    <ClInclude Include="include\hnRoadBrowseCache.h" />
+    <ClInclude Include="include\RoadCameraBrightness.h" />
+    <ClInclude Include="include\RoadLoadTrace.h" />
+  </ItemGroup>
 </Project>

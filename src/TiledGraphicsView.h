@@ -1,5 +1,7 @@
-﻿#ifndef TILEDGRAPHICSVIEW_H
+﻿#include <QPointer>
+#ifndef TILEDGRAPHICSVIEW_H
 #define TILEDGRAPHICSVIEW_H
+#include "ThumbnailTilePreview.h"
 
 #include <QCoreApplication>
 #include <QGraphicsView>
@@ -94,6 +96,20 @@ public:
     }
 
     explicit TiledGraphicsView(QWidget* parent = nullptr);
+    // 统一图元编号和绘制接口；加载策略只决定导航、调度和默认视口。
+    enum LoadingPolicy { StandardLoading, PriorityDatabase };
+    TiledGraphicsView(QWidget* parent, LoadingPolicy policy);
+    bool usesPriorityTiles() const { return m_loadingPolicy == PriorityDatabase && m_contentMode == ContentMode::DatabaseTiles; }
+    void setAsyncRoadNavigation(bool enabled);
+    bool focusOnImage(const QString& imageName, qreal x, qreal y, double scale = -1.0);
+    void setHighResolutionThreshold(double percent);
+    double highResolutionThreshold() const;
+    double highResolutionThresholdForLevel(int level) const;
+    double displayScale() const;
+    bool hasPendingDrawing() const;
+    void waitForImageIo();
+    void setDrawingGeometry(DrawShape shapeType, bool freehandLine);
+    QPixmap exportRegionData(const QRectF& sceneRect, ExportQuality quality, bool drawDefects, int maximumEdge);
     ~TiledGraphicsView();
 
     // =====================================================================
@@ -324,6 +340,20 @@ public:
      * @param mode 浏览、绘制、导出框或移动模式。
      */
     void setViewMode(ViewMode mode);
+
+    // 仅控制显示辅助线；默认关闭，不改变标注与导出内容。
+    void setLaneAlignment(const QSharedPointer<LaneAlignment>& model);
+    QSharedPointer<LaneAlignment> laneAlignment() const { return m_laneAlignment; }
+    void setLaneAlignmentPicking(bool enabled);
+    bool laneAlignmentPicking() const { return m_laneAlignmentPicking; }
+    void setLaneAlignmentEditing(bool enabled) { m_laneAlignmentEditing=enabled; }
+    QPainterPath subdivideLanePath(const QPainterPath& path,bool sourceCoordinates=false) const;
+    QPointF laneScenePoint(const QPointF& point,bool inverse=false) const;
+    QString laneSourceFingerprint() const;
+    void setCameraBoundariesVisible(bool visible);
+    void setTileBoundariesVisible(bool visible);
+    bool cameraBoundariesVisible() const { return m_cameraBoundariesVisible; }
+    bool tileBoundariesVisible() const { return m_tileBoundariesVisible; }
 
     /**
      * @brief 清空当前显示内容、图元和相关缓存，并恢复可重新加载状态。
@@ -668,6 +698,7 @@ public slots:
         int requestSerial, QImage image);
 
 signals:
+    void sigLaneAlignmentPoint(const QString& imageName,QPointF originalPoint,int lane);
     // =====================================================================
     // 对外通知信号
     // =====================================================================
@@ -756,6 +787,8 @@ protected:
     void resizeEvent(QResizeEvent* event) override;
 
     /** @brief View 绘制事件。 */
+	bool viewportEvent(QEvent* event) override;
+	void focusOutEvent(QFocusEvent* event) override;
     void paintEvent(QPaintEvent* event) override;
 
     /**
@@ -810,9 +843,12 @@ private:
     struct CompareCurtainFrame
     {
         DbImageInfo info;
+        QSharedPointer<TileDatabaseGeometry> geometry;
         QPixmap thumbnail;
+        QSharedPointer<ThumbnailTilePreview> tilePreview;
         QHash<TileKey, QPixmap> loadedTiles;
         bool thumbnailLoading = false;
+        qint64 thumbnailRetryAt = 0;
     };
 
     /** @brief 正在异步加载的卷帘瓦片与目标帧索引映射。 */
@@ -980,7 +1016,10 @@ private:
     // =====================================================================
 
     QGraphicsScene* m_scene;                       ///< View 使用的 Scene。
-    QList<TunnelSectionItem*> m_items;             ///< 当前数据库瓦片图层 Item 列表。
+    QSharedPointer<LaneAlignment> m_laneAlignment;
+    bool m_laneAlignmentPicking = false;
+    bool m_laneAlignmentEditing = false;
+	QList<TunnelSectionItem*> m_items;             ///< 当前数据库瓦片图层 Item 列表。
     QRectF m_databaseImageSceneRect;                ///< DB 图片场景范围，addLayer 时增量维护，避免 O(N²) 重算。
     LayoutOrientation m_databaseLayoutOrientation = LayoutOrientation::Vertical; ///< DB Item 实际建立布局时的方向，防止事后修改 m_orientation 破坏二分索引。
     QSet<TunnelSectionItem*> m_databaseScheduledItems; ///< 上一次处于预取/高清调度范围的 DB Item。
@@ -1079,6 +1118,11 @@ private:
     int m_scrollSpeed;                              ///< 键盘/程序导航基础滚动速度。
     bool m_enableKeyNav = true;                     ///< 是否启用内置键盘导航。
     bool m_singleFrameNavigationEnabled = false;    ///< 是否启用一次一帧导航。
+    QPixmap m_acquisitionOverlay;
+    QTransform m_acquisitionOverlayTransform;
+    QSize m_acquisitionOverlaySize;
+    bool m_cameraBoundariesVisible = false;
+    bool m_tileBoundariesVisible = false;
     bool m_isFastScrolling = false;                 ///< 是否处于快速滚动/导航状态；此时优先使用缩略图。
 
     /**
@@ -1106,6 +1150,62 @@ private:
 
 protected:
     QString m_strViewName;                          ///< 当前 View 的业务名称。
+
+private:
+    LoadingPolicy m_loadingPolicy;
+    double m_dHighResolutionThreshold;
+    bool m_bExplicitThreshold;
+    void resetTileSchedule();
+    void scheduleHudUpdate();
+	bool m_freehandLine = false;
+	int m_maxTileSize = 1;
+    QSet<TunnelSectionItem*> m_scheduledItems;
+    void applyZoom(double factor, QGraphicsView::ViewportAnchor anchor);
+    void noteNavigation();
+    void settleNavigation();
+    void geometryAvailable(TunnelSectionItem* item);
+    void warmNextGeometry();
+    bool m_asyncRoadNavigation = false;
+    bool m_navigationMoving = false;
+    bool m_navigationGesture = false;
+    bool m_applyingFocus = false;
+    QTimer m_navigationIdleTimer;
+    QTimer m_geometryWarmTimer;
+    int m_geometryWarmIndex = 0;
+    QPointer<TunnelSectionItem> m_pendingFocus;
+    QPointF m_pendingFocusLocal;
+    double m_pendingFocusScale = -1;
+    QTimer m_hudTimer;
+    QTimer m_curtainRefillTimer;
+    QElapsedTimer m_curtainRetryClock;
+    QHash<QString, qint64> m_curtainFailedUntil;
+    QPointF m_lastScheduleCenter;
+    bool m_scheduleCenterValid = false;
+    bool m_tileTraceEnabled = false;
+    qint64 m_frameCount = 0;
+    qint64 m_paintTotalMs = 0;
+    qint64 m_paintMaxMs = 0;
+    void databaseFocusOnPosition(const QPointF& scenePos, double targetScale);
+    void databaseUpdateHUD();
+    void databaseScrollContentsBy(int dx, int dy);
+    void databaseResizeEvent(QResizeEvent* event);
+    void databaseWheelEvent(QWheelEvent* event);
+    void databaseKeyPressEvent(QKeyEvent* event);
+    void databaseKeyReleaseEvent(QKeyEvent* event);
+    void databaseMouseMoveEvent(QMouseEvent* event);
+    void databaseMousePressEvent(QMouseEvent* event);
+    void databaseMouseReleaseEvent(QMouseEvent* event);
+    void databasePaintEvent(QPaintEvent* event);
+    void databaseUpdateVisibleTiles();
+    double databaseGetFitScale() const;
+    bool databaseGlobalSceneToMap(QPointF pt, QString & imageName, int& localX, int& localY);
+    QPixmap databaseExportRegionDataToWord(const QRectF& sceneRect, ExportQuality quality /*= Export_HighRes*/, bool drawDefects /*= true*/);
+    cv::Mat databaseExportRegionGrayMat(const QRectF& sceneRect, ExportQuality quality, bool drawDefects);
+    cv::Mat databaseExportRegionMat(const QRectF& sceneRect,
+	ExportQuality quality,
+	bool drawDefects,
+	bool returnBgr);
+    cv::Mat databaseGetMatByImageName(QString qstrImageName);
 };
 
 #endif // TILEDGRAPHICSVIEW_H

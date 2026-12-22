@@ -82,7 +82,7 @@ struct ImagePackApiDyn
 
 #define RESOLVE_IMAGEPACK(member, symbol, type) \
         member = reinterpret_cast<type>(library->resolve(symbol)); \
-        if (!member) { error = QStringLiteral("ImagePack.dll 缺少导出函数: ") + QString::fromLatin1(symbol); return; }
+        if (!member) { error = QStringLiteral(u"ImagePack.dll \u7f3a\u5c11\u5bfc\u51fa\u51fd\u6570: ") + QString::fromLatin1(symbol); return; }
 
         RESOLVE_IMAGEPACK(getApiVersion, "ImagePack_GetApiVersion", FnGetApiVersion);
         RESOLVE_IMAGEPACK(getApiVersionString, "ImagePack_GetApiVersionString", FnGetApiVersionString);

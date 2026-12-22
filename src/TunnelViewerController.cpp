@@ -1,4 +1,6 @@
-﻿#include "TunnelViewerController.h"
+﻿#include "TileDatabaseGeometry.h"
+#include <QtConcurrentRun>
+#include "TunnelViewerController.h"
 
 // 这里才需要包含具体的实现类
 #include "TiledGraphicsView.h" 
@@ -123,6 +125,8 @@ void TunnelViewerController::restoreViewUpdates(bool blockSignals)
 
 bool TunnelViewerController::loadRoute(const QString& rootPath)
 {
+    // 仅数据库优先策略使用隧道工程的目录装载规则。
+    if (m_view && m_view->usesPriorityTiles()) return loadRoute(rootPath, nullptr);
     if (!m_view || !m_factory) {
         qWarning() << QString::fromLocal8Bit( "Controller未初始化 View 或 Factory");
         return false;
@@ -569,4 +573,171 @@ void TunnelViewerController::clear()
 	m_view->clear();
 	m_packFrameInfos.clear();
     //m_currentTotalLength = 0;
+}
+
+bool TunnelViewerController::loadRoute(const QString& rootPath, QProgressDialog* projectProgress,
+    const QList<DbImageInfo>* catalog, bool preloadGeometry)
+{
+    if (!m_view || !m_factory) {
+
+        return false;
+    }
+    m_rootPath = rootPath;
+	m_view->setLayoutOrientation(m_factory->layoutOrientation());
+
+    m_view->set_scrollSpeed(m_factory->scrollSpeed());
+
+    clear(); // 先清空旧的
+
+    QDir dir(rootPath);
+    if (!dir.exists()) {
+        m_curTunnelNames.clear();
+        return false;
+    }
+
+    if (projectProgress)
+    {
+        projectProgress->setLabelText(QStringLiteral(u"\u6b63\u5728\u8bfb\u53d6\u56fe\u5c42\u76ee\u5f55..."));
+        projectProgress->setValue(65);
+        QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+    }
+
+    // 1. 获取所有子文件夹
+	QList<DbImageInfo> subImages;
+    if (catalog)
+    {
+        bool inRange = m_strBegImageName.isEmpty();
+        for (const DbImageInfo& info : *catalog)
+        {
+            if (info.originalName == m_strBegImageName) inRange = true;
+            if (!inRange) continue;
+            subImages.append(info);
+            if (info.originalName == m_strEndImageName) break;
+        }
+    }
+    else subImages = scanDatabaseFolder(rootPath);
+
+    // 2.  排序
+    if (m_factory) {
+     //   m_factory->sortDatabaseFolder(subImages);
+    }
+
+	// 仅保留已成功创建图层的当前隧道名称。
+	m_curTunnelNames.clear();
+
+
+    //  获取拼接方向
+    auto orientation = m_factory->layoutOrientation();
+
+    // =========================================================
+    // 🟢 性能优化 1: 暂时禁止 View 的视口更新
+    // 否则每添加一个 Item，View 可能会尝试重绘或计算，拖慢 10倍 速度
+    // =========================================================
+    m_view->setUpdatesEnabled(false);
+    if (m_view->scene()) m_view->scene()->blockSignals(true); // 暂时屏蔽场景信号
+    // =========================================================
+    // 🟢 UI 优化: 创建进度条
+    // =========================================================
+    int totalCount = subImages.size();
+    QProgressDialog localProgress(QStringLiteral(u"\u6b63\u5728\u52a0\u8f7d\u9879\u76ee\u6570\u636e..."),
+		QStringLiteral(u"\u53d6\u6d88"),
+        0, totalCount, m_view);
+    // 打开工程时复用入口进度条；其他加载操作保持原有独立进度条。
+    QProgressDialog& progress = projectProgress ? *projectProgress : localProgress;
+    if (!projectProgress)
+    {
+        progress.setWindowModality(Qt::WindowModal);
+        progress.setMinimumDuration(500);
+        progress.setValue(0);
+    }
+
+    // 5. 循环加载
+    int i = 0;
+    int loadedCount = 0;
+    QThreadPool geometryPool;
+    const int geometryBatchSize = 4;
+    geometryPool.setMaxThreadCount(geometryBatchSize);
+    QVector<QFuture<QSharedPointer<TileDatabaseGeometry>>> geometryBatch;
+
+
+    // 3. 循环加载
+    for (const DbImageInfo& dbInfo : subImages) {
+
+        // 🟢 更新进度条
+        if (projectProgress)
+        {
+            progress.setLabelText(QStringLiteral(u"\u6b63\u5728\u521d\u59cb\u5316\u56fe\u5c42 %1/%2\uff1a%3")
+                .arg(i + 1).arg(totalCount).arg(dbInfo.originalName));
+            progress.setValue(65 + (30 * i / qMax(1, totalCount)));
+            QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+        }
+        else progress.setValue(i);
+        ++i;
+        // 如果用户点了取消
+        if (progress.wasCanceled()) {
+
+            // 恢复更新
+            m_view->setUpdatesEnabled(true);
+            if (m_view->scene()) m_view->scene()->blockSignals(false);
+			clear();
+			m_curTunnelNames.clear();
+            return false;
+        }
+		QString dbPath = dbInfo.dbFilePath;
+
+        if (preloadGeometry)
+        {
+            const int index = i - 1;
+            const int inBatch = index % geometryBatchSize;
+            if (inBatch == 0)
+            {
+                geometryBatch.clear();
+                for (int next = index; next < qMin(index + geometryBatchSize, totalCount); ++next)
+                {
+                    const DbImageInfo info = subImages.at(next);
+                    geometryBatch.append(QtConcurrent::run(&geometryPool, [info]()
+                    {
+                        return TileDatabaseGeometry::acquire(info.dbFilePath, QSize(info.width, info.height), info.tileSize);
+                    }));
+                }
+            }
+            geometryBatch[inBatch].waitForFinished();
+        }
+
+        // 地铁复用目录扫描所得的元数据，初始化图层时复用已校验的网格。
+        AbstractTileSource* source = (catalog || preloadGeometry) ? m_factory->createFromInfo(dbInfo) : m_factory->create(dbPath);
+
+        qreal fixed = 0;
+
+        // 检查数据源是否有效
+        if (source && source->isValid()) {
+            // 创建图元
+			// TODO 卷帘分析新增：把数据库真实里程一并交给 View；旧 addLayer 接口仍保留。
+            m_view->addLayer(source, dbInfo);
+			m_curTunnelNames.push_back(dbInfo.originalName);
+			++loadedCount;
+
+        }
+        else {
+
+            if (source) delete source;
+
+        }
+    }
+    // 进度条完成
+    progress.setValue(projectProgress ? 95 : totalCount);
+    // =========================================================
+       // 🟢 恢复 View 更新
+       // =========================================================
+    if (m_view->scene()) m_view->scene()->blockSignals(false);
+    m_view->setUpdatesEnabled(true);
+
+	if (loadedCount == 0) {
+		m_curTunnelNames.clear();
+
+		return false;
+	}
+
+    m_view->resetToFit();
+    return true;
 }

@@ -1,4 +1,7 @@
-﻿#include "TiledGraphicsView.h"
+﻿#include "hnRoadBrowseCache.h"
+#include <QCryptographicHash>
+#include "TiledGraphicsView.h"
+#include "ImageAcquisitionOverlay.h"
 #include "../include/tools/AbstractTool.h"
 #include "../include/tools/DefectDrawTool.h"
 #include "hnTextureViewportWidget.h"
@@ -287,11 +290,20 @@ static void drawSdkTileImage(QPainter& painter, const QRectF& itemSceneRect, con
 }
 
 TiledGraphicsView::TiledGraphicsView(QWidget* parent)
+    : TiledGraphicsView(parent, StandardLoading)
+{
+    // 旧入口仍使用默认软件视口，普通图片和 ImagePack 不改变加载规则。
+}
+
+TiledGraphicsView::TiledGraphicsView(QWidget* parent, LoadingPolicy policy)
     : QGraphicsView(parent)
     , m_vecSleeperManager(nullptr)
     , m_orientation(LayoutOrientation::Vertical)
     , m_scrollSpeed(50)
     , m_isSynchronizingViewPosition(false)
+    , m_loadingPolicy(policy)
+    , m_dHighResolutionThreshold(25.0)
+    , m_bExplicitThreshold(false)
 { 
 	qRegisterMetaType<AnnotationDrawContext>("AnnotationDrawContext");
 	m_sequencePreviewCache.setMemoryLimitBytes(64LL * 1024LL * 1024LL);
@@ -308,9 +320,68 @@ TiledGraphicsView::TiledGraphicsView(QWidget* parent)
         }
     }
     // 配置 GraphicsView (硬件加速、事件拦?
+    if (usesPriorityTiles())
+    {
+        m_orientation = LayoutOrientation::Horizontal;
+        m_renderBackend = RenderBackend_OpenGL;
+    }
     setupGraphicsView();
     // 绑定信号槽、快捷键、定时器
     setupConnections();
+    m_curtainRetryClock.start();
+    m_curtainRefillTimer.setSingleShot(true);
+    m_curtainRefillTimer.setTimerType(Qt::PreciseTimer);
+    connect(&m_curtainRefillTimer, &QTimer::timeout, this, &TiledGraphicsView::updateCurtainCompareResources);
+    m_hudTimer.setSingleShot(true);
+    m_hudTimer.setInterval(100);
+    connect(&m_hudTimer, &QTimer::timeout, this, &TiledGraphicsView::updateHUD);
+    m_tileTraceEnabled = qgetenv("HN_TILE_TRACE") == "1";
+    m_perfTimer.start();
+	connect(AsyncImageLoader::instance(), &AsyncImageLoader::sigThumbnailReady,
+		this, [this](QObject* consumer, const QString& path, const QPixmap& pix) {
+        if (consumer != this) return;
+		for (int i = 0; i < m_compareCurtainFrames.size(); ++i) {
+			CompareCurtainFrame& frame = m_compareCurtainFrames[i];
+			if (frame.info.dbFilePath != path) continue;
+
+			frame.thumbnailLoading = false;
+            if (pix.isNull())
+            {
+                frame.thumbnailRetryAt = m_curtainRetryClock.elapsed() + 2000;
+                if (!m_curtainRefillTimer.isActive()) m_curtainRefillTimer.start(2000);
+            }
+			if (m_curtainEnabled && m_curtainNeededFrames.contains(i) && !pix.isNull()) {
+				frame.thumbnail = pix;
+				viewport()->update();
+			}
+		}
+	});
+
+	connect(AsyncImageLoader::instance(), &AsyncImageLoader::sigImageReady,
+		this, [this](QObject* consumer, const QString& path, const QPixmap& pix) {
+        if (consumer != this) return;
+		if (!m_curtainPendingTiles.contains(path)) return;
+
+		const CurtainPendingTile pending = m_curtainPendingTiles.take(path);
+		if (!m_curtainEnabled || !m_curtainNeededTiles.contains(path)
+			|| pending.frameIndex < 0 || pending.frameIndex >= m_compareCurtainFrames.size()
+			|| pix.isNull()) {
+            if (pix.isNull())
+            {
+                m_curtainFailedUntil.insert(path, m_curtainRetryClock.elapsed() + 2000);
+                if (!m_curtainRefillTimer.isActive()) m_curtainRefillTimer.start(2000);
+            }
+			return;
+		}
+
+		CompareCurtainFrame& frame = m_compareCurtainFrames[pending.frameIndex];
+		if (frame.loadedTiles.size() >= 200) return;
+		frame.loadedTiles.insert(pending.key, pix);
+        m_curtainFailedUntil.remove(path);
+        m_curtainRefillTimer.start(8);
+		viewport()->update();
+	});
+
 	setViewMode(Mode_Browse);
 	// ?? 挂载万能绘制工具，并告诉它画什么形?
 	m_defaultDrawTool = new DefectDrawTool(m_curDrawShape);
@@ -318,28 +389,6 @@ TiledGraphicsView::TiledGraphicsView(QWidget* parent)
 	m_currentTool = m_defaultDrawTool;
 	m_ownsCurrentTool = false;
 
-    // 卷帘比较复用同一个异步加载器，只缓存当前需要的比较图，避免另外两个软件增加额外线程。
-    connect(AsyncImageLoader::instance(), &AsyncImageLoader::sigThumbnailLoaded, this,
-        [this](const QString& path, const QPixmap& pix) {
-            for (int i = 0; i < m_compareCurtainFrames.size(); ++i) {
-                CompareCurtainFrame& frame = m_compareCurtainFrames[i];
-                if (frame.info.dbFilePath != path) continue;
-                frame.thumbnailLoading = false;
-                if (m_curtainEnabled && m_curtainNeededFrames.contains(i) && !pix.isNull()) { frame.thumbnail = pix; viewport()->update(); }
-            }
-        });
-    connect(AsyncImageLoader::instance(), &AsyncImageLoader::sigImageLoaded, this,
-        [this](const QString& path, const QPixmap& pix) {
-            if (!m_curtainPendingTiles.contains(path)) return;
-            const CurtainPendingTile pending = m_curtainPendingTiles.take(path);
-            if (!m_curtainEnabled || !m_curtainNeededTiles.contains(path)
-                || pending.frameIndex < 0 || pending.frameIndex >= m_compareCurtainFrames.size() || pix.isNull()) return;
-            CompareCurtainFrame& frame = m_compareCurtainFrames[pending.frameIndex];
-            if (frame.loadedTiles.size() >= 200) return;
-            frame.loadedTiles.insert(pending.key, pix);
-            updateCurtainCompareResources();
-            viewport()->update();
-        });
 }
 
 TiledGraphicsView::~TiledGraphicsView()
@@ -514,7 +563,7 @@ void TiledGraphicsView::setActiveTool(AbstractTool* tool, bool takeOwnership)
         m_currentMode = Mode_Draw;
         setDragMode(QGraphicsView::NoDrag);
         setCursor(Qt::CrossCursor);
-        DrawModelStr = QString::fromLocal8Bit("绘图模式 [自定义工具]");
+        DrawModelStr = QStringLiteral(u"\u7ed8\u56fe\u6a21\u5f0f [\u81ea\u5b9a\u4e49\u5de5\u5177]");
         updateVisibleTiles();
     }
 }
@@ -654,7 +703,7 @@ bool TiledGraphicsView::tryMapToExactImageLayer(const QString& imageName, qreal 
 
 		if (normalizedImageBaseName(item->getSource()->oriImageName()) == targetName)
 		{
-			scenePos = item->mapToScene(QPointF(localX, localY));
+			scenePos = item->mapToScene(item->alignedLocal(QPointF(localX, localY)));
 			return true;
 		}
 	}
@@ -686,7 +735,7 @@ bool TiledGraphicsView::tryMapToGlobalScene(const QString & imageName, qreal loc
 	{
 		if (item && item->getImageName().contains(imageName))
 		{
-			scenePos = item->mapToScene(QPointF(localX, localY));
+			scenePos = item->mapToScene(item->alignedLocal(QPointF(localX, localY)));
 			return true;
 		}
 	}
@@ -734,7 +783,7 @@ QPointF TiledGraphicsView::mapToGlobalScene(const QString & imageName, qreal loc
 		TunnelSectionItem* cachedItem = m_imageItemCache.value(imageName, nullptr);
 		if (cachedItem && isSameImageNameForSdkView(cachedItem->getImageName(), imageName))
 		{
-			return cachedItem->mapToScene(QPointF(localX, localY));
+			return cachedItem->mapToScene(cachedItem->alignedLocal(QPointF(localX, localY)));
 		}
 		if (cachedItem)
 		{
@@ -760,7 +809,7 @@ QPointF TiledGraphicsView::mapToGlobalScene(const QString & imageName, qreal loc
 			{
 				m_imageItemCache.insert(itemInfo.completeBaseName(), item);
 			}
-			return item->mapToScene(QPointF(localX, localY));
+			return item->mapToScene(item->alignedLocal(QPointF(localX, localY)));
 		}
 	}
 
@@ -801,6 +850,8 @@ void TiledGraphicsView::clearImageItemLookupCache()
 
 void TiledGraphicsView::focusOnPosition(const QPointF& scenePos, double targetScale)
 {
+    // 数据库连续浏览使用按视口调度的加载策略。
+    if (usesPriorityTiles()) return databaseFocusOnPosition(scenePos, targetScale);
     // 1. 如果指定了缩放级别，先应用缩?
     if (targetScale > 0) {
         // [限制上下限逻辑] 保持和你 wheelEvent 里一样的逻辑
@@ -841,7 +892,7 @@ void TiledGraphicsView::focusOnPosition(const QPointF& scenePos, double targetSc
 
 	// 3. 发送坐标信号给外部 HUD
 	if (hoverItem) {
-		QPointF localPos = hoverItem->mapFromScene(scenePos);
+		QPointF localPos = hoverItem->originalLocal(hoverItem->mapFromScene(scenePos));
 		emit sigCursorInfoChanged(
 			hoverItem->getImageName(),
 			(int)localPos.x(),
@@ -1504,9 +1555,16 @@ void TiledGraphicsView::addLayer(AbstractTileSource* source)
 
 void TiledGraphicsView::addLayer(AbstractTileSource* source, const DbImageInfo& imageInfo)
 {
+    m_acquisitionOverlay=QPixmap();
 	m_contentMode = ContentMode::DatabaseTiles;
 	if (m_items.isEmpty()) m_databaseLayoutOrientation = m_orientation;
-    TunnelSectionItem* item = new TunnelSectionItem(source);
+    TunnelSectionItem* item = new TunnelSectionItem(source, nullptr, usesPriorityTiles());
+    if (usesPriorityTiles())
+    {
+    m_maxTileSize = qMax(m_maxTileSize,item->getTileSize());
+    connect(item,&TunnelSectionItem::sigGeometryReady,this,[this,item]() { geometryAvailable(item); });
+    connect(item,&TunnelSectionItem::sigPreviewReady,this,[this]() { if(!m_debounceTimer->isActive())m_debounceTimer->start(); });
+    }
     // 基准图片放在卷帘层之下，标注仍保持在上层。
     item->setZValue(-1000.0);
 	connect(item, &TunnelSectionItem::sigTilesUpdated, this, [this, item]() {
@@ -1584,6 +1642,8 @@ void TiledGraphicsView::addLayer(AbstractTileSource* source, const DbImageInfo& 
 
 void TiledGraphicsView::clearImages()
 {
+    resetTileSchedule();
+    m_acquisitionOverlay=QPixmap();
     clearCurtainCompare();
     clearVirtualSequence();
 
@@ -1616,6 +1676,10 @@ void TiledGraphicsView::clearImages()
 
 void TiledGraphicsView::clear()
 {
+    resetTileSchedule();
+    m_laneAlignment.clear();m_laneAlignmentEditing=false;setLaneAlignmentPicking(false);
+
+    m_acquisitionOverlay=QPixmap();
     clearCurtainCompare();
 	clearVirtualSequence();
 	clearAnnotations();
@@ -1656,6 +1720,8 @@ void TiledGraphicsView::resetToFit()
 
 void TiledGraphicsView::updateHUD()
 {
+    // 数据库连续浏览使用按视口调度的加载策略。
+    if (usesPriorityTiles()) return databaseUpdateHUD();
 	// DB 切片数量由 sigTilesUpdated 增量维护，避免每次 HUD 更新扫描全部图片。
 	const int loadedTiles = qMax(0, m_databaseTotalLoadedTiles);
     bool isHighResMode = loadedTiles > 0;
@@ -1674,6 +1740,7 @@ void TiledGraphicsView::updateHUD()
 
 void TiledGraphicsView::setViewMode(ViewMode mode)
 {
+    if (mode != Mode_Draw && m_defaultDrawTool && m_defaultDrawTool->isFreehandDrawing()) m_defaultDrawTool->cancelDrawing();
     m_currentMode = mode; 
  	setDragMode(QGraphicsView::NoDrag);
 	if (m_exportBoxItem)
@@ -1683,19 +1750,19 @@ void TiledGraphicsView::setViewMode(ViewMode mode)
     if (mode == Mode_Browse) {
         setDragMode(QGraphicsView::NoDrag);
         setCursor(Qt::ArrowCursor);
-		DrawModelStr = QString::fromLocal8Bit("浏览模式");
+		DrawModelStr = QStringLiteral(u"\u6d4f\u89c8\u6a21\u5f0f");
     }
     else if (mode == Mode_Move)
     {
         setDragMode(QGraphicsView::NoDrag);
         setCursor(Qt::SizeVerCursor);
-        DrawModelStr = QString::fromLocal8Bit("移动模式");
+        DrawModelStr = QStringLiteral(u"\u79fb\u52a8\u6a21\u5f0f");
     }
     else if (mode == Mode_Draw)
     {
 		setDragMode(QGraphicsView::NoDrag);
 		setCursor(Qt::CrossCursor); // 绘图模式用十字光?
-		DrawModelStr = QString::fromLocal8Bit("绘图模式");
+		DrawModelStr = QStringLiteral(u"\u7ed8\u56fe\u6a21\u5f0f");
 
 		startDrawingDefect(m_curDrawShape);
     }
@@ -1728,6 +1795,8 @@ void TiledGraphicsView::setViewMode(ViewMode mode)
 
 void TiledGraphicsView::scrollContentsBy(int dx, int dy)
 {
+    // 数据库连续浏览使用按视口调度的加载策略。
+    if (usesPriorityTiles()) return databaseScrollContentsBy(dx, dy);
     QGraphicsView::scrollContentsBy(dx, dy);
     // 双视图程序同步由防抖计时器统一发布位置，避免同一位置连续计算两次。
     if (!m_isSynchronizingViewPosition)
@@ -1757,6 +1826,8 @@ void TiledGraphicsView::setTunnelLocationMoveEnabled(bool enabled)
 
 void TiledGraphicsView::resizeEvent(QResizeEvent* event)
 {
+    // 数据库连续浏览使用按视口调度的加载策略。
+    if (usesPriorityTiles()) return databaseResizeEvent(event);
     QGraphicsView::resizeEvent(event);
 
      double minScale = getFitScale();
@@ -1781,6 +1852,8 @@ void TiledGraphicsView::resizeEvent(QResizeEvent* event)
 
 void TiledGraphicsView::paintEvent(QPaintEvent* event)
 {
+    // 数据库连续浏览使用按视口调度的加载策略。
+    if (usesPriorityTiles()) return databasePaintEvent(event);
     // 仅数据库高清视口按当前已解码尺寸估算需求，不改变高清开启条件。
     hnTextureViewportWidget* pViewport = dynamic_cast<hnTextureViewportWidget*>(viewport());
     if (pViewport && m_contentMode == ContentMode::DatabaseTiles)
@@ -1925,6 +1998,8 @@ bool TiledGraphicsView::stepSingleFrame(int visualDelta)
 }
 
 void TiledGraphicsView::wheelEvent(QWheelEvent* event) {
+    // 数据库连续浏览使用按视口调度的加载策略。
+    if (usesPriorityTiles()) return databaseWheelEvent(event);
     // ---------------------------------------------------------
      // ?? 1. 缩放逻辑 (Ctrl + 滚轮)
      // ---------------------------------------------------------
@@ -2043,6 +2118,8 @@ void TiledGraphicsView::wheelEvent(QWheelEvent* event) {
 }
 
 void TiledGraphicsView::keyPressEvent(QKeyEvent* event) {
+    // 数据库连续浏览使用按视口调度的加载策略。
+    if (usesPriorityTiles()) return databaseKeyPressEvent(event);
 
     // 如果外部禁用了导航（比如正在输入文字，或处于编辑模式），直接透传给父?
     if (!m_enableKeyNav) {
@@ -2156,7 +2233,9 @@ void TiledGraphicsView::keyPressEvent(QKeyEvent* event) {
 }
 
 void TiledGraphicsView::keyReleaseEvent(QKeyEvent* event)
-{ 
+{
+    // 数据库连续浏览使用按视口调度的加载策略。
+    if (usesPriorityTiles()) return databaseKeyReleaseEvent(event);
     if (event->key() == Qt::Key_Shift) {
 		if (m_navigationSettleTimer) m_navigationSettleTimer->start();
     }
@@ -2174,6 +2253,8 @@ void TiledGraphicsView::keyReleaseEvent(QKeyEvent* event)
 
 void TiledGraphicsView::mouseMoveEvent(QMouseEvent* event)
 {
+    // 数据库连续浏览使用按视口调度的加载策略。
+    if (usesPriorityTiles()) return databaseMouseMoveEvent(event);
     if (m_isDraggingCurtain) {
         m_curtainLinePosition = (m_curtainOrientation == CurtainOrientation::Vertical) ? event->pos().x() : event->pos().y();
         updateCurtainCompareResources();
@@ -2291,7 +2372,7 @@ void TiledGraphicsView::mouseMoveEvent(QMouseEvent* event)
 
     // 3. 发送坐标信号给外部 HUD
     if (hoverItem) {
-        QPointF localPos = hoverItem->mapFromScene(scenePos);
+        QPointF localPos = hoverItem->originalLocal(hoverItem->mapFromScene(scenePos));
         QString info = QString::fromLocal8Bit("图名: %1 | 坐标: (%2, %3)")
             .arg(hoverItem->getImageName())
             .arg((int)localPos.x())
@@ -2309,6 +2390,25 @@ void TiledGraphicsView::mouseMoveEvent(QMouseEvent* event)
 
 void TiledGraphicsView::mousePressEvent(QMouseEvent* event)
 {
+    // 数据库连续浏览使用按视口调度的加载策略。
+    if (usesPriorityTiles()) return databaseMousePressEvent(event);
+    if(m_laneAlignmentEditing && !m_laneAlignmentPicking && event->button()==Qt::LeftButton){event->accept();return;}
+
+    if (m_laneAlignmentPicking && event->button()==Qt::LeftButton)
+    {
+        const QPointF point=mapToScene(event->pos());
+        const QList<QGraphicsItem*> candidates=m_scene->items(point);
+        for(QGraphicsItem* candidate : candidates)
+        {
+            TunnelSectionItem* item=dynamic_cast<TunnelSectionItem*>(candidate);
+            if(!item)continue;
+            const QPointF source=item->originalLocal(item->mapFromScene(point));
+            if(!item->originalRect().contains(source))continue;
+            emit sigLaneAlignmentPoint(item->getImageName(),source,item->laneAt(source.y()));break;
+        }
+        event->accept();return;
+    }
+
     // DXF 测量优先处理，避免与绘图/拖动模式抢事件。
     if (m_dxfMeasureEnabled) {
         if (event->button() == Qt::LeftButton) { emit sigDxfMeasurePoint(mapToScene(event->pos())); event->accept(); return; }
@@ -2425,6 +2525,10 @@ void TiledGraphicsView::mousePressEvent(QMouseEvent* event)
 
 void TiledGraphicsView::mouseReleaseEvent(QMouseEvent* event)
 {
+    // 数据库连续浏览使用按视口调度的加载策略。
+    if (usesPriorityTiles()) return databaseMouseReleaseEvent(event);
+    if(m_laneAlignmentEditing && event->button()==Qt::LeftButton){event->accept();return;}
+
     if (m_isDraggingCurtain && event->button() == Qt::LeftButton) {
         m_isDraggingCurtain = false;
         unsetCursor();
@@ -2645,6 +2749,25 @@ void TiledGraphicsView::applyRenderBackend()
 
 void TiledGraphicsView::setupConnections()
 {
+    m_navigationIdleTimer.setSingleShot(true);
+    m_navigationIdleTimer.setInterval(180);
+    connect(&m_navigationIdleTimer,&QTimer::timeout,this,&TiledGraphicsView::settleNavigation);
+    m_geometryWarmTimer.setInterval(250);
+    connect(&m_geometryWarmTimer,&QTimer::timeout,this,&TiledGraphicsView::warmNextGeometry);
+    connect(horizontalScrollBar(),&QScrollBar::sliderPressed,this,[this]() { if(m_asyncRoadNavigation){m_navigationGesture=true;noteNavigation();} });
+    connect(verticalScrollBar(),&QScrollBar::sliderPressed,this,[this]() { if(m_asyncRoadNavigation){m_navigationGesture=true;noteNavigation();} });
+    connect(AsyncImageLoader::instance(), &AsyncImageLoader::sigBrightnessChanged,
+        this, [this](int)
+        {
+            AsyncImageLoader::instance()->cancelRequests(this);
+            m_curtainPendingTiles.clear(); m_curtainFailedUntil.clear();
+            for (CompareCurtainFrame& frame : m_compareCurtainFrames)
+            {
+                frame.loadedTiles.clear(); frame.thumbnail=QPixmap(); frame.thumbnailLoading=false;
+            }
+            m_debounceTimer->start(0);
+        });
+
     // 2. 初始化防抖定时器
     m_debounceTimer = new QTimer(this);
     m_debounceTimer->setSingleShot(true);
@@ -2677,7 +2800,8 @@ void TiledGraphicsView::setupConnections()
 	});
 
 	auto onSilderReleased = [this]()
-	{ 
+	{
+        if (m_asyncRoadNavigation) { m_navigationGesture = false; m_navigationIdleTimer.start(); }
 		m_debounceTimer->start();
 		if (m_navigationSettleTimer != nullptr) m_navigationSettleTimer->start();
 	};
@@ -2762,6 +2886,8 @@ void TiledGraphicsView::emitUserViewBottomAnchorChanged()
 
 void TiledGraphicsView::updateVisibleTiles()
 {
+    // 数据库连续浏览使用按视口调度的加载策略。
+    if (usesPriorityTiles()) return databaseUpdateVisibleTiles();
 	
 	QElapsedTimer timer;
 	timer.start();
@@ -2912,11 +3038,16 @@ void TiledGraphicsView::updateVisibleTiles()
 			continue;
 		}
 
-		if (prefetchRect.intersects(itemRect)) item->ensureThumbnailRequested();
+		if (prefetchRect.intersects(itemRect)) { item->updateThumbnailRegion(prefetchRect, m_currentScale,visibleSceneRect); item->ensureThumbnailRequested(); }
 		else item->releaseThumbnail();
 
 		if (m_isFastScrolling) item->unloadAll();
-		else item->updateVisibleTiles(highResRect, m_currentScale, m_lodThresholdMultiplier);
+		else
+        {
+            double dMultiplier = m_lodThresholdMultiplier;
+            if (m_bExplicitThreshold) dMultiplier = m_dHighResolutionThreshold / (15.0 * viewport()->devicePixelRatioF());
+            item->updateVisibleTiles(highResRect, m_currentScale, dMultiplier);
+        }
 	}
 
 	m_databaseScheduledItems = currentScheduled;
@@ -2946,6 +3077,8 @@ void TiledGraphicsView::cancelCurrentDrawing()
 
 double TiledGraphicsView::getFitScale() const
 {
+    // 数据库连续浏览使用按视口调度的加载策略。
+    if (usesPriorityTiles()) return databaseGetFitScale();
     if (m_contentMode == ContentMode::VirtualSequence)
     {
 		if (m_sequenceModel.isNull() || m_sequenceModel->isEmpty()) return 1.0;
@@ -3025,6 +3158,7 @@ QList<QGraphicsItem*> TiledGraphicsView::getVisualItems(QPoint viewPos)
 
 void TiledGraphicsView::setDrawingGeometry(DrawShape shapeType)
 {
+    if (m_freehandLine || shapeType == Shape_Draft) return setDrawingGeometry(shapeType, false);
 	if (m_curDrawShape != shapeType)
 	{
 		m_curDrawShape = shapeType;
@@ -3048,7 +3182,10 @@ void TiledGraphicsView::startDrawingDefect(DrawShape shapeType)
 	m_currentTool = m_defaultDrawTool;
 	m_ownsCurrentTool = false;
 	if (!m_defaultDrawTool) return;
-	m_defaultDrawTool->ChangeShapeType(shapeType);
+	m_tunnelLocationMoveEnabled = false;
+    m_curDrawShape = shapeType;
+    if (shapeType != Shape_Line) m_freehandLine = false;
+    m_defaultDrawTool->ChangeShapeType(shapeType, m_freehandLine);
 	setDragMode(QGraphicsView::NoDrag);
 	setCursor(Qt::CrossCursor);
 
@@ -3058,25 +3195,30 @@ void TiledGraphicsView::startDrawingDefect(DrawShape shapeType)
 	// ?? 修复点：动态更新左上角提示文字
 	// ==========================================
 	if (shapeType == Shape_Point) {
-		DrawModelStr = QString::fromLocal8Bit("绘图模式 [点]");
+		DrawModelStr = QStringLiteral(u"\u7ed8\u56fe\u6a21\u5f0f [\u70b9]");
 	}
 	else if (shapeType == Shape_Line) {
-		DrawModelStr = QString::fromLocal8Bit("绘图模式 [线]");
+		DrawModelStr = QStringLiteral(u"\u7ed8\u56fe\u6a21\u5f0f [\u7ebf]");
+        if (m_freehandLine) DrawModelStr = QStringLiteral(u"\u7ed8\u56fe\u6a21\u5f0f [\u81ea\u7531\u63cf\u7ebf]");
 	}
 	else if (shapeType == Shape_Polygon) {
-		DrawModelStr = QString::fromLocal8Bit("绘图模式 [面]");
+		DrawModelStr = QStringLiteral(u"\u7ed8\u56fe\u6a21\u5f0f [\u9762]");
 	}
-	else if (shapeType == Shape_Rectangle)
-	{
-		DrawModelStr = QString::fromLocal8Bit("绘图模式 [矩形]");
+	else if (shapeType == Shape_Draft)
+    {
+        DrawModelStr = QStringLiteral(u"\u7ed8\u5236\u75c5\u5bb3");
+    }
+    else if (shapeType == Shape_Rectangle)
+    {
+        DrawModelStr = QStringLiteral(u"\u7ed8\u56fe\u6a21\u5f0f [\u77e9\u5f62]");
 	}
     else if (shapeType == Shape_ObliqueRectangle)
     {
-        DrawModelStr = QString::fromLocal8Bit("绘图模式 [斜矩形]");
+        DrawModelStr = QStringLiteral(u"\u7ed8\u56fe\u6a21\u5f0f [\u659c\u77e9\u5f62]");
     }
 	else if (shapeType == Shape_ThreePointRectangle)
 	{
-		DrawModelStr = QString::fromLocal8Bit("绘图模式 [三点矩形]");
+		DrawModelStr = QStringLiteral(u"\u7ed8\u56fe\u6a21\u5f0f [\u4e09\u70b9\u77e9\u5f62]");
 	}
 
 	// ?? 强制触发一次可见性更新，立刻刷新左上角的 HUD 文字
@@ -3084,6 +3226,7 @@ void TiledGraphicsView::startDrawingDefect(DrawShape shapeType)
 }
 
 void TiledGraphicsView::setLodLevel(int level) {
+    if (usesPriorityTiles()) return setHighResolutionThreshold(highResolutionThresholdForLevel(level));
     // 1. 限制范围 1~10
     if (level < 1) level = 1;
     if (level > 10) level = 10;
@@ -3097,6 +3240,7 @@ void TiledGraphicsView::setLodLevel(int level) {
 
     double step = 1.25 / 9.0;
 
+    m_bExplicitThreshold = false;
     m_lodThresholdMultiplier = 1.5 - (level - 1) * step;
 
     // 3. 立即刷新
@@ -3107,6 +3251,8 @@ void TiledGraphicsView::setLodLevel(int level) {
 
 bool TiledGraphicsView::GlobalSceneToMap(QPointF pt, QString & imageName, int& localX, int& localY)
 {
+    // 数据库连续浏览使用按视口调度的加载策略。
+    if (usesPriorityTiles()) return databaseGlobalSceneToMap(pt, imageName, localX, localY);
 	if (m_contentMode == ContentMode::VirtualSequence && m_coordinateMapper.isValid())
 	{
 		ImageCoordinate coordinate;
@@ -3120,6 +3266,17 @@ bool TiledGraphicsView::GlobalSceneToMap(QPointF pt, QString & imageName, int& l
 		localY = qBound(0, qRound(coordinate.localPos.y()), descriptor.imageSize.height());
 		return true;
 	}
+    if(m_laneAlignment && m_laneAlignment->active())
+    {
+        for(QGraphicsItem* candidate:m_scene->items(pt))
+        {
+            TunnelSectionItem* item=dynamic_cast<TunnelSectionItem*>(candidate);if(!item)continue;
+            const QPointF local=item->originalLocal(item->mapFromScene(pt));
+            if(!item->originalRect().contains(local))continue;
+            imageName=item->getImageName();localX=qFloor(local.x());localY=qFloor(local.y());return true;
+        }
+        return false;
+    }
 	const int itemIndex = databaseItemIndexAtScenePos(pt, false);
 	if (itemIndex < 0 || itemIndex >= m_items.size()) return false;
 	TunnelSectionItem* item = m_items.at(itemIndex);
@@ -3432,6 +3589,7 @@ void TiledGraphicsView::setImageBrightness(int value)
 //TODO 新增功能 20260310 增加图像导出功能?
 QPixmap TiledGraphicsView::exportRegionData(const QRectF& sceneRect, ExportQuality quality, bool drawDefects)
 {
+    if (usesPriorityTiles()) return exportRegionData(sceneRect, quality, drawDefects, 0);
 	if (m_contentMode == ContentMode::VirtualSequence)
 		return QPixmap::fromImage(renderVirtualSequenceRegion(sceneRect, quality, drawDefects));
 	if (sceneRect.isEmpty() || m_items.isEmpty()) return QPixmap();
@@ -3457,12 +3615,12 @@ QPixmap TiledGraphicsView::exportRegionData(const QRectF& sceneRect, ExportQuali
 		QRectF itemRect = item->sceneBoundingRect();
 		if (!sceneRect.intersects(itemRect)) continue; 
 		AbstractTileSource* source = item->getSource();
+        if(item->hasLaneAlignment() || (source && source->tileGeometry()->isVariable())){item->renderAlignedRegion(&painter,sceneRect,quality==Export_Thumbnail);continue;}
 
 		if (quality == Export_Thumbnail) {
-			QImage thumb(source->getThumbnailImage());
-			if (!thumb.isNull()) { 
-				painter.drawImage(itemRect, thumb);
-			}
+            const QRectF target = sceneRect.intersected(itemRect);
+            const QRectF local = item->mapRectFromScene(target);
+            source->drawThumbnailRegion(&painter, local, target);
 		}
 		else {
 			int tSize = item->getTileSize();
@@ -3550,9 +3708,10 @@ void TiledGraphicsView::updateCurtainCompareResources()
 
 	const QRectF visibleSceneRect = mapToScene(clipViewport).boundingRect();
 	QSet<int> neededFrames;
+    QHash<int, QRectF> thumbnailRegions;
 	QSet<QString> neededTiles;
 	QList<QPair<int, QPair<int, int>>> tileRequests;
-	const bool highResolution = m_currentScale >= (0.15 * m_lodThresholdMultiplier);
+	const bool highResolution = displayScale() * 100.0 >= m_dHighResolutionThreshold;
 
 	for (const BaseCurtainFrame& baseFrame : m_baseCurtainFrames) {
 		if (!baseFrame.item || !baseFrame.info.hasRealMileage) continue;
@@ -3577,7 +3736,7 @@ void TiledGraphicsView::updateCurtainCompareResources()
 			if (overlapEnd <= overlapStart) continue;
 
 			neededFrames.insert(frameIndex);
-			if (!highResolution) continue;
+
 
 			const double sourceX1 = imageXAtMileage(compareInfo, overlapStart);
 			const double sourceX2 = imageXAtMileage(compareInfo, overlapEnd);
@@ -3595,16 +3754,16 @@ void TiledGraphicsView::updateCurtainCompareResources()
 				* compareInfo.height,
 				static_cast<double>(compareInfo.height));
 
-			const int tileSize = qMax(1, compareInfo.tileSize);
-			const int startCol = qMax(0, qFloor(sourceLeft / tileSize));
-			const int endCol = qMax(startCol, qFloor(qMax(sourceLeft, sourceRight - 0.01) / tileSize));
-			const int startRow = qMax(0, qFloor(sourceTop / tileSize));
-			const int endRow = qMax(startRow, qFloor(qMax(sourceTop, sourceBottom - 0.01) / tileSize));
+			const QRectF previewRegion(sourceLeft, sourceTop, sourceRight - sourceLeft, sourceBottom - sourceTop);
+            thumbnailRegions[frameIndex] = thumbnailRegions.value(frameIndex).united(previewRegion);
+            if (!highResolution) continue;
+            int startCol,endCol,startRow,endRow;
+            if(!m_compareCurtainFrames[frameIndex].geometry->range(previewRegion,startCol,endCol,startRow,endRow))continue;
 
 			for (int row = startRow; row <= endRow; ++row) {
 				for (int col = startCol; col <= endCol; ++col) {
 					const QString requestUri = QString("%1|%2|%3")
-						.arg(compareInfo.dbFilePath).arg(col).arg(row);
+						.arg(compareInfo.dbFilePath).arg(col).arg(row)+m_compareCurtainFrames[frameIndex].geometry->cacheSuffix();
 					neededTiles.insert(requestUri);
 					tileRequests.append(qMakePair(frameIndex, qMakePair(col, row)));
 				}
@@ -3614,10 +3773,33 @@ void TiledGraphicsView::updateCurtainCompareResources()
 
 	m_curtainNeededFrames = neededFrames;
 	m_curtainNeededTiles = neededTiles;
+    auto pending = m_curtainPendingTiles.begin();
+    while (pending != m_curtainPendingTiles.end())
+    {
+        if (!neededTiles.contains(pending.key())) pending = m_curtainPendingTiles.erase(pending);
+        else ++pending;
+    }
+    auto failed = m_curtainFailedUntil.begin();
+    while (failed != m_curtainFailedUntil.end())
+    {
+        if (!neededTiles.contains(failed.key())) failed = m_curtainFailedUntil.erase(failed);
+        else ++failed;
+    }
+    AsyncImageLoader::instance()->retainImageRequests(this, neededTiles);
+    QSet<QString> thumbnailPaths;
+    for (int frameIndex : neededFrames) thumbnailPaths.insert(m_compareCurtainFrames[frameIndex].info.dbFilePath);
+    AsyncImageLoader::instance()->retainDatabaseThumbnails(this, thumbnailPaths);
 
 	for (int frameIndex = 0; frameIndex < m_compareCurtainFrames.size(); ++frameIndex) {
 		CompareCurtainFrame& frame = m_compareCurtainFrames[frameIndex];
+        if (!frame.tilePreview.isNull())
+        {
+            if (neededFrames.contains(frameIndex)) frame.tilePreview->updateRegion(thumbnailRegions.value(frameIndex), m_currentScale);
+            else frame.tilePreview->release();
+        }
+
 		if (!neededFrames.contains(frameIndex)) {
+            frame.thumbnailLoading = false;
 			frame.thumbnail = QPixmap();
 			frame.loadedTiles.clear();
 			continue;
@@ -3625,10 +3807,10 @@ void TiledGraphicsView::updateCurtainCompareResources()
 
 		auto tileIt = frame.loadedTiles.begin();
 		while (tileIt != frame.loadedTiles.end()) {
-			const int col = tileIt.key().x / qMax(1, frame.info.tileSize);
-			const int row = tileIt.key().y / qMax(1, frame.info.tileSize);
+			const int col = frame.geometry->columnAt(tileIt.key().x);
+			const int row = frame.geometry->rowAt(tileIt.key().y);
 			const QString requestUri = QString("%1|%2|%3")
-				.arg(frame.info.dbFilePath).arg(col).arg(row);
+				.arg(frame.info.dbFilePath).arg(col).arg(row)+frame.geometry->cacheSuffix();
 			if (!neededTiles.contains(requestUri)) {
 				tileIt = frame.loadedTiles.erase(tileIt);
 			}
@@ -3644,6 +3826,14 @@ void TiledGraphicsView::updateCurtainCompareResources()
 		if (m_curtainPendingTiles.size() >= 50) break;
 		requestCurtainTile(request.first, request.second.first, request.second.second);
 	}
+    bool thumbnailRetry = false;
+    for (int frameIndex : neededFrames)
+    {
+        const CompareCurtainFrame& frame = m_compareCurtainFrames[frameIndex];
+        if (frame.thumbnail.isNull() && !frame.thumbnailLoading && frame.thumbnailRetryAt > 0) thumbnailRetry = true;
+    }
+    if ((!m_curtainFailedUntil.isEmpty() || thumbnailRetry) && !m_curtainRefillTimer.isActive())
+        m_curtainRefillTimer.start(2000);
 }
 
 void TiledGraphicsView::paintCurtainCompare(QPainter* painter, const QRectF& exposedRect)
@@ -3718,7 +3908,9 @@ void TiledGraphicsView::paintCurtainCompare(QPainter* painter, const QRectF& exp
 				qAbs(clippedSourceX2 - clippedSourceX1), compareInfo.height);
 			const bool reverseHorizontally = targetDelta * sourceDelta < 0.0;
 
-			if (!compareFrame.thumbnail.isNull()) {
+			if (!compareFrame.tilePreview.isNull())
+                compareFrame.tilePreview->draw(painter, sourceRect, targetRect, reverseHorizontally);
+            if (!compareFrame.thumbnail.isNull()) {
 				// 缩略图像素尺寸通常小于原图，原图裁剪坐标需按比例换算。
 				const qreal thumbnailScaleX = static_cast<qreal>(compareFrame.thumbnail.width())
 					/ compareInfo.width;
@@ -3736,8 +3928,7 @@ void TiledGraphicsView::paintCurtainCompare(QPainter* painter, const QRectF& exp
 				const QPixmap& tile = tileIt.value();
 				if (tile.isNull()) continue;
 
-				const QRectF tileSourceRect(tileIt.key().x, tileIt.key().y,
-					tile.width(), tile.height());
+				const QRectF tileSourceRect=compareFrame.geometry->tileRect(compareFrame.geometry->columnAt(tileIt.key().x),compareFrame.geometry->rowAt(tileIt.key().y));
 				const QRectF sourceIntersection = sourceRect.intersected(tileSourceRect);
 				if (sourceIntersection.isEmpty()) continue;
 
@@ -3754,8 +3945,9 @@ void TiledGraphicsView::paintCurtainCompare(QPainter* painter, const QRectF& exp
 
 				const QRectF tileTargetRect(qMin(tileTargetX1, tileTargetX2), targetTop,
 					qAbs(tileTargetX2 - tileTargetX1), targetBottom - targetTop);
-				const QRectF tileLocalSource = sourceIntersection.translated(
-					-tileSourceRect.left(), -tileSourceRect.top());
+				const QRectF tileLocalSource((sourceIntersection.left()-tileSourceRect.left())*tile.width()/tileSourceRect.width(),
+                    (sourceIntersection.top()-tileSourceRect.top())*tile.height()/tileSourceRect.height(),
+                    sourceIntersection.width()*tile.width()/tileSourceRect.width(),sourceIntersection.height()*tile.height()/tileSourceRect.height());
 				drawMappedPixmap(tileTargetRect, tile, tileLocalSource,
 					reverseHorizontally);
 			}
@@ -3765,9 +3957,67 @@ void TiledGraphicsView::paintCurtainCompare(QPainter* painter, const QRectF& exp
 	painter->restore();
 }
 
+void TiledGraphicsView::setCameraBoundariesVisible(bool visible)
+{
+    if (m_cameraBoundariesVisible==visible) return;
+    m_cameraBoundariesVisible=visible;
+    m_acquisitionOverlay=QPixmap();
+    viewport()->update();
+}
+
+void TiledGraphicsView::setTileBoundariesVisible(bool visible)
+{
+    if (m_tileBoundariesVisible==visible) return;
+    m_tileBoundariesVisible=visible;
+    m_acquisitionOverlay=QPixmap();
+    viewport()->update();
+}
+
 void TiledGraphicsView::drawForeground(QPainter* painter, const QRectF& rect)
 {
 	QGraphicsView::drawForeground(painter, rect);
+    if (painter && (m_cameraBoundariesVisible || m_tileBoundariesVisible))
+    {
+        const QTransform world=painter->worldTransform();
+        const QSize logicalSize=viewport()->size();
+        if (m_acquisitionOverlay.isNull() || m_acquisitionOverlayTransform!=world || m_acquisitionOverlaySize!=logicalSize)
+        {
+            const qreal ratio=viewport()->devicePixelRatioF();
+            QImage image(QSize(qCeil(logicalSize.width()*ratio),qCeil(logicalSize.height()*ratio)),QImage::Format_ARGB32_Premultiplied);
+            if (!image.isNull())
+            {
+                image.setDevicePixelRatio(ratio);
+                image.fill(Qt::transparent);
+                QPainter raster(&image);
+                raster.setFont(painter->font());
+                raster.setTransform(world);
+                const QRectF visible=mapToScene(viewport()->rect()).boundingRect();
+                ImageAcquisitionOverlay overlay;
+                TunnelSectionItem* labelItem=nullptr;
+                for (TunnelSectionItem* item : databaseItemsIntersecting(visible))
+                {
+                    if (!item || !item->getSource()) continue;
+                    const int tile=item->getTileSize();
+                    const int height=item->getSource()->totalSize().height();
+                    if (tile>0 && height>0
+                        && (!labelItem || item->sceneBoundingRect().left()<labelItem->sceneBoundingRect().left()))
+                        labelItem=item;
+                    overlay.draw(&raster,item,visible,viewport()->rect(),m_cameraBoundariesVisible,m_tileBoundariesVisible,false);
+                }
+                if ((m_cameraBoundariesVisible || m_tileBoundariesVisible) && labelItem)
+                    overlay.drawLabels(&raster,labelItem,viewport()->rect());
+                raster.end();
+                m_acquisitionOverlay=QPixmap::fromImage(image);
+                m_acquisitionOverlayTransform=world;
+                m_acquisitionOverlaySize=logicalSize;
+            }
+        }
+        painter->save();
+        painter->resetTransform();
+        painter->drawPixmap(QPointF(0,0),m_acquisitionOverlay);
+        painter->restore();
+    }
+
 	if (!m_curtainEnabled || !painter) return;
 
 	painter->save();
@@ -3799,6 +4049,11 @@ bool TiledGraphicsView::setCurtainCompareImages(const QList<DbImageInfo>& compar
 
 		CompareCurtainFrame frame;
 		frame.info = info;
+        frame.geometry.reset(new TileDatabaseGeometry(info.dbFilePath,QSize(info.width,info.height),info.tileSize));
+        if(!frame.geometry->isValid())continue;
+        QSharedPointer<ThumbnailTileDatabase> thumbnails(new ThumbnailTileDatabase(info.dbFilePath,QSize(info.width,info.height),info.tileSize,frame.geometry));
+        if (thumbnails->isValid())
+            frame.tilePreview.reset(new ThumbnailTilePreview(thumbnails, this, [this]() { viewport()->update(); }));
 		m_compareCurtainFrames.append(frame);
 	}
 
@@ -3838,11 +4093,15 @@ bool TiledGraphicsView::setCurtainCompareEnabled(bool enabled)
 	}
 	else {
 		m_curtainEnabled = false;
+        AsyncImageLoader::instance()->cancelRequests(this);
+        m_curtainRefillTimer.stop();
+        m_curtainFailedUntil.clear();
 		m_isDraggingCurtain = false;
 		m_curtainNeededFrames.clear();
 		m_curtainNeededTiles.clear();
 		m_curtainPendingTiles.clear();
 		for (CompareCurtainFrame& frame : m_compareCurtainFrames) {
+        if (!frame.tilePreview.isNull()) frame.tilePreview->release();
 			frame.thumbnail = QPixmap();
 			frame.loadedTiles.clear();
 			frame.thumbnailLoading = false;
@@ -3882,6 +4141,9 @@ qreal TiledGraphicsView::curtainPosition() const
 
 void TiledGraphicsView::clearCurtainCompare()
 {
+    AsyncImageLoader::instance()->cancelRequests(this);
+    m_curtainRefillTimer.stop();
+    m_curtainFailedUntil.clear();
 	setCurtainCompareEnabled(false);
 	m_compareCurtainFrames.clear();
 }
@@ -3922,28 +4184,32 @@ void TiledGraphicsView::requestCurtainThumbnail(int frameIndex)
 {
 	if (frameIndex < 0 || frameIndex >= m_compareCurtainFrames.size()) return;
 	CompareCurtainFrame& frame = m_compareCurtainFrames[frameIndex];
-	if (!frame.thumbnail.isNull() || frame.thumbnailLoading) return;
+    if (!frame.tilePreview.isNull()) return;
+
+	if (!frame.thumbnail.isNull() || frame.thumbnailLoading
+        || m_curtainRetryClock.elapsed() < frame.thumbnailRetryAt) return;
 
 	frame.thumbnailLoading = true;
-	AsyncImageLoader::instance()->requestThumbnail(frame.info.dbFilePath, QSize(2048, 2048));
+	AsyncImageLoader::instance()->requestDatabaseThumbnail(frame.info.dbFilePath, QSize(2048, 2048), this, 0);
 }
 
 void TiledGraphicsView::requestCurtainTile(int frameIndex, int col, int row)
 {
 	if (frameIndex < 0 || frameIndex >= m_compareCurtainFrames.size()) return;
 	CompareCurtainFrame& frame = m_compareCurtainFrames[frameIndex];
-	const TileKey key = { col * frame.info.tileSize, row * frame.info.tileSize };
+	const TileKey key = { frame.geometry->columnStart(col),frame.geometry->rowStart(row) };
 	if (frame.loadedTiles.contains(key) || frame.loadedTiles.size() >= 200) return;
 
 	const QString requestUri = QString("%1|%2|%3")
-		.arg(frame.info.dbFilePath).arg(col).arg(row);
-	if (m_curtainPendingTiles.contains(requestUri)) return;
+		.arg(frame.info.dbFilePath).arg(col).arg(row)+frame.geometry->cacheSuffix();
+	if (m_curtainPendingTiles.contains(requestUri)
+        || m_curtainFailedUntil.value(requestUri, 0) > m_curtainRetryClock.elapsed()) return;
 
 	CurtainPendingTile pending;
 	pending.frameIndex = frameIndex;
 	pending.key = key;
 	m_curtainPendingTiles.insert(requestUri, pending);
-	AsyncImageLoader::instance()->requestImage(requestUri);
+	AsyncImageLoader::instance()->requestImage(requestUri, this, 0);
 }
 
 void TiledGraphicsView::recreateCurtainItem()
@@ -3957,6 +4223,8 @@ void TiledGraphicsView::recreateCurtainItem()
 //TODO 新增功能 增加图像导出功能，返?cv::Mat 灰度图格?(极速单通道零拷贝版)
 cv::Mat TiledGraphicsView::exportRegionGrayMat(const QRectF& sceneRect, ExportQuality quality, bool drawDefects)
 {
+    // 数据库连续浏览使用按视口调度的加载策略。
+    if (usesPriorityTiles()) return databaseExportRegionGrayMat(sceneRect, quality, drawDefects);
 	if (m_contentMode == ContentMode::VirtualSequence)
 	{
 		QImage image = renderVirtualSequenceRegion(sceneRect, quality, drawDefects).convertToFormat(QImage::Format_Grayscale8);
@@ -3987,9 +4255,12 @@ cv::Mat TiledGraphicsView::exportRegionGrayMat(const QRectF& sceneRect, ExportQu
 		if (!sceneRect.intersects(itemRect)) continue;
 
 		AbstractTileSource* source = item->getSource();
+        if(item->hasLaneAlignment() || (source && source->tileGeometry()->isVariable())){item->renderAlignedRegion(&painter,sceneRect,quality==Export_Thumbnail);continue;}
 
 		if (quality == Export_Thumbnail) {
-			// 缩略图逻辑（按需放开?
+            const QRectF target = sceneRect.intersected(itemRect);
+            const QRectF local = item->mapRectFromScene(target);
+            source->drawThumbnailRegion(&painter, local, target);
 		}
 		else {
 			int tSize = item->getTileSize();
@@ -4059,6 +4330,8 @@ cv::Mat TiledGraphicsView::exportRegionMat(const QRectF& sceneRect,
 	bool drawDefects,
 	bool returnBgr)
 {
+    // 数据库连续浏览使用按视口调度的加载策略。
+    if (usesPriorityTiles()) return databaseExportRegionMat(sceneRect, quality, drawDefects, returnBgr);
 	if (m_contentMode == ContentMode::VirtualSequence)
 	{
 		QImage image = renderVirtualSequenceRegion(sceneRect, quality, drawDefects).convertToFormat(QImage::Format_RGB888);
@@ -4099,13 +4372,16 @@ cv::Mat TiledGraphicsView::exportRegionMat(const QRectF& sceneRect,
 		}
 
 		AbstractTileSource* source = item->getSource();
+        if(item->hasLaneAlignment() || (source && source->tileGeometry()->isVariable())){item->renderAlignedRegion(&painter,sceneRect,quality==Export_Thumbnail);continue;}
 		if (!source) {
 			continue;
 		}
 
 		if (quality == Export_Thumbnail) {
-			// 你当前原函数里缩略图逻辑也是注释掉的，这里先保持一?
-			continue;
+            const QRectF target = sceneRect.intersected(itemRect);
+            const QRectF local = item->mapRectFromScene(target);
+            source->drawThumbnailRegion(&painter, local, target);
+            continue;
 		}
 
 		int tSize = item->getTileSize();
@@ -4190,6 +4466,8 @@ cv::Mat TiledGraphicsView::exportRegionMat(const QRectF& sceneRect,
 
 QPixmap TiledGraphicsView::exportRegionDataToWord(const QRectF& sceneRect, ExportQuality quality /*= Export_HighRes*/, bool drawDefects /*= true*/)
 {
+    // 数据库连续浏览使用按视口调度的加载策略。
+    if (usesPriorityTiles()) return databaseExportRegionDataToWord(sceneRect, quality, drawDefects);
 	if (m_contentMode == ContentMode::VirtualSequence)
 	{
 		QImage image = renderVirtualSequenceRegion(sceneRect, quality, drawDefects);
@@ -4225,12 +4503,12 @@ QPixmap TiledGraphicsView::exportRegionDataToWord(const QRectF& sceneRect, Expor
 		if (!sceneRect.intersects(itemRect)) continue;
 
 		AbstractTileSource* source = item->getSource();
+        if(item->hasLaneAlignment() || (source && source->tileGeometry()->isVariable())){item->renderAlignedRegion(&painter,sceneRect,quality==Export_Thumbnail);continue;}
 
 		if (quality == Export_Thumbnail) {
-			/*	QImage thumb = source->getThumbnailImage();
-				if (!thumb.isNull()) {
-					painter.drawImage(itemRect, thumb);
-				}*/
+            const QRectF target = sceneRect.intersected(itemRect);
+            const QRectF local = item->mapRectFromScene(target);
+            source->drawThumbnailRegion(&painter, local, target);
 		}
 		else {
 			int tSize = item->getTileSize();
@@ -4301,6 +4579,8 @@ QPixmap TiledGraphicsView::exportRegionDataToWord(const QRectF& sceneRect, Expor
 // 指定某图片名获取该Mat指针
 cv::Mat TiledGraphicsView::getMatByImageName(QString qstrImageName)
 {
+    // 数据库连续浏览使用按视口调度的加载策略。
+    if (usesPriorityTiles()) return databaseGetMatByImageName(qstrImageName);
 	if (m_contentMode == ContentMode::VirtualSequence && !m_sequenceModel.isNull() && !m_sequenceSource.isNull())
 	{
 		const int sourceIndex = m_sequenceModel->sourceIndexForName(qstrImageName);
@@ -4421,8 +4701,1783 @@ double TiledGraphicsView::getImageWidth()
 		return m_sequenceModel->descriptor(0).imageSize.width();
 	if (m_items.size() > 0)
 	{ 
-		return (double)m_items[0]->boundingRect().width();
+		return (double)m_items[0]->getSource()->totalSize().width();
 	}
 
 	return 0.0;
+}
+
+
+void TiledGraphicsView::setLaneAlignment(const QSharedPointer<LaneAlignment>& model)
+{
+    m_laneAlignment=model;
+    QRectF bounds;
+    for (TunnelSectionItem* item : m_items)
+    {
+        item->setLaneAlignment(model);
+        bounds=bounds.isEmpty() ? item->sceneBoundingRect() : bounds.united(item->sceneBoundingRect());
+    }
+    m_acquisitionOverlay=QPixmap();
+    if (!bounds.isEmpty()) m_scene->setSceneRect(bounds);
+    updateVisibleTiles();viewport()->update();
+}
+void TiledGraphicsView::setLaneAlignmentPicking(bool enabled)
+{
+    m_laneAlignmentPicking=enabled;
+    if (enabled) {setViewMode(Mode_Browse);setDragMode(QGraphicsView::NoDrag);setCursor(Qt::CrossCursor);}
+    else unsetCursor();
+}
+QString TiledGraphicsView::laneSourceFingerprint() const
+{
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    for (TunnelSectionItem* item : m_items)
+    {
+        const AbstractTileSource* source=item->getSource();
+        hash.addData(QString("%1|%2|%3|%4|%5|%6|%7\n").arg(QFileInfo(source->getDbPath()).fileName())
+            .arg(source->totalSize().width()).arg(source->totalSize().height()).arg(source->tileSize())
+            .arg(item->pos().x(),0,'g',17).arg(source->isHMirrored()).arg(source->isVMirrored()).toUtf8());
+        const auto geometry=source->tileGeometry();
+        if(geometry->hasSeparator() || geometry->isVariable())hash.addData(geometry->signature().toUtf8());
+    }
+    return QString::fromLatin1(hash.result().toHex());
+}
+QPointF TiledGraphicsView::laneScenePoint(const QPointF& point,bool inverse) const
+{
+    if (m_laneAlignment.isNull() || !m_laneAlignment->active()) return point;
+    // Scene空间索引只返回附近图元，避免鼠标移动扫描全部工程。
+    const QList<QGraphicsItem*> candidates=m_scene->items(point);
+    for (QGraphicsItem* candidate : candidates)
+    {
+        TunnelSectionItem* item=dynamic_cast<TunnelSectionItem*>(candidate);
+        if (!item) continue;
+        const QPointF local=item->mapFromScene(point);
+        const QPointF original=inverse ? item->originalLocal(local) : local;
+        if (!item->originalRect().contains(original)) continue;
+        return item->mapToScene(inverse ? original : item->alignedLocal(local));
+    }
+    return point;
+}
+QPainterPath TiledGraphicsView::subdivideLanePath(const QPainterPath& path,bool sourceCoordinates) const
+{
+    if (m_laneAlignment.isNull() || !m_laneAlignment->active()) return path;
+    QPainterPath result;QPointF previous;
+    for (int n=0;n<path.elementCount();++n)
+    {
+        const QPainterPath::Element element=path.elementAt(n);const QPointF current(element.x,element.y);
+        if (element.isMoveTo() || n==0)
+        {result.moveTo(sourceCoordinates ? laneScenePoint(current) : current);previous=current;continue;}
+        QVector<qreal> cuts;cuts.append(0);cuts.append(1);
+        const QPointF delta=current-previous;
+        if (qAbs(delta.x())>0.000001)
+            for (const QPointF& anchor : m_laneAlignment->anchors)
+            {
+                const qreal x=sourceCoordinates ? anchor.x() : anchor.y();const qreal t=(x-previous.x())/delta.x();
+                if(t>0 && t<1) cuts.append(t);
+            }
+        const QRectF region=QRectF(previous,current).normalized().adjusted(-1,-1,1,1);
+        const QList<QGraphicsItem*> candidates=m_scene->items(region);
+        for (QGraphicsItem* candidate : candidates)
+        {
+            TunnelSectionItem* item=dynamic_cast<TunnelSectionItem*>(candidate);if(!item)continue;
+            if(qAbs(delta.y())>0.000001)
+            {
+                const qreal t=(item->pos().y()+item->laneBoundary()-previous.y())/delta.y();
+                if(t>0 && t<1) {cuts.append(qMax(qreal(0),t-0.01/qAbs(delta.y())));cuts.append(qMin(qreal(1),t+0.01/qAbs(delta.y())));}
+            }
+            if(qAbs(delta.x())>0.000001)
+                for(qreal x : {item->pos().x(),item->pos().x()+item->originalRect().width()})
+                {const qreal t=(x-previous.x())/delta.x();if(t>0 && t<1)cuts.append(t);}
+        }
+        std::sort(cuts.begin(),cuts.end());
+        qreal last=-1;
+        for(qreal t : cuts)
+        {
+            if(t<=0 || qAbs(t-last)<0.00000001)continue;
+            const QPointF p=previous+delta*t;result.lineTo(sourceCoordinates ? laneScenePoint(p) : p);last=t;
+        }
+        previous=current;
+    }
+    return result;
+}
+
+void TiledGraphicsView::applyZoom(double factor,QGraphicsView::ViewportAnchor anchor)
+{
+    const double current=transform().m11();
+    if(current<=0)return;
+    const double minimum=getFitScale();
+    const double target=qBound(minimum,current*factor,qMax(20.0,minimum));
+    factor=target/current;
+    if(qAbs(factor-1.0)<=0.001)return;
+    const auto previous = transformationAnchor();
+    if (m_defaultDrawTool && m_defaultDrawTool->isFreehandDrawing() && !m_isPanning &&
+        viewport()->rect().contains(mapFromScene(m_defaultDrawTool->freehandEnd())))
+    {
+        m_defaultDrawTool->updateFreehandViewport();
+        const QPointF end = m_defaultDrawTool->freehandEnd();
+        const QPointF viewportEnd = viewportTransform().map(end);
+
+        // 以描线末端为锚点，补偿缩放引起的屏幕坐标偏移。
+        setTransformationAnchor(QGraphicsView::NoAnchor);
+        scale(factor, factor);
+        m_currentScale = target;
+        const QPointF offset = viewportTransform().map(end) - viewportEnd;
+        horizontalScrollBar()->setValue(horizontalScrollBar()->value() + qRound(offset.x()));
+        verticalScrollBar()->setValue(verticalScrollBar()->value() + qRound(offset.y()));
+        setTransformationAnchor(previous);
+        m_defaultDrawTool->finishFreehandZoom(viewportEnd);
+    }
+    else
+    {
+        setTransformationAnchor(anchor);
+        scale(factor, factor);
+        m_currentScale = target;
+        if (anchor == QGraphicsView::AnchorViewCenter) setTransformationAnchor(previous);
+        if (m_defaultDrawTool) m_defaultDrawTool->updateFreehandViewport();
+    }
+    if(m_asyncRoadNavigation)noteNavigation();
+    updateVisibleTiles();
+}
+void TiledGraphicsView::setAsyncRoadNavigation(bool enabled)
+{
+    m_asyncRoadNavigation=enabled;
+    if(!enabled){m_navigationIdleTimer.stop();m_geometryWarmTimer.stop();m_navigationMoving=false;m_pendingFocus.clear();}
+    else if(!m_items.isEmpty())m_geometryWarmTimer.start();
+}
+void TiledGraphicsView::noteNavigation()
+{
+    if(!m_asyncRoadNavigation)return;
+    hnRoadBrowseCache::instance()->cancel(this);
+    if(!m_applyingFocus)m_pendingFocus.clear();
+    m_navigationMoving=true;m_geometryWarmTimer.stop();m_navigationIdleTimer.start();
+}
+void TiledGraphicsView::settleNavigation()
+{
+    if(!m_asyncRoadNavigation)return;
+    if(m_navigationGesture || ((QApplication::mouseButtons() & (Qt::LeftButton|Qt::MiddleButton)) && m_currentMode==Mode_Browse))
+    {m_navigationIdleTimer.start();return;}
+    m_navigationMoving=false;updateVisibleTiles();m_geometryWarmTimer.start();
+}
+bool TiledGraphicsView::focusOnImage(const QString& name,qreal x,qreal y,double scaleValue)
+{
+    for(TunnelSectionItem* item:m_items)
+    {
+        if(normalizedImageBaseName(item->getImageName())!=normalizedImageBaseName(name))continue;
+        item->requestRoadPreview(0);
+        m_applyingFocus=true;m_pendingFocus=item;m_pendingFocusLocal=QPointF(x,y);m_pendingFocusScale=scaleValue;
+        if(item->requestGeometry(0))
+        {
+            const QPointF local=item->alignedLocal(m_pendingFocusLocal);
+            if(qIsFinite(local.x()) && qIsFinite(local.y()))focusOnPosition(item->mapToScene(local),scaleValue);
+            m_pendingFocus.clear();
+        }
+        else if(!item->hasLaneAlignment())focusOnPosition(item->mapToScene(QPointF(x,y)),scaleValue);
+        m_applyingFocus=false;return true;
+    }
+    return false;
+}
+void TiledGraphicsView::geometryAvailable(TunnelSectionItem* item)
+{
+    m_maxTileSize=qMax(m_maxTileSize,item->getTileSize());m_acquisitionOverlay=QPixmap();
+    if(m_asyncRoadNavigation && !m_navigationMoving && !m_geometryWarmTimer.isActive())m_geometryWarmTimer.start();
+    if(m_pendingFocus==item && item->geometryReady())
+    {
+        const QPointF local=item->alignedLocal(m_pendingFocusLocal);
+        if(qIsFinite(local.x()) && qIsFinite(local.y()))
+        {
+            m_applyingFocus=true;focusOnPosition(item->mapToScene(local),m_pendingFocusScale);m_applyingFocus=false;
+        }
+        m_pendingFocus.clear();
+    }
+    if(!m_debounceTimer->isActive())m_debounceTimer->start();
+    viewport()->update();
+}
+void TiledGraphicsView::warmNextGeometry()
+{
+    if(!m_asyncRoadNavigation || m_navigationMoving || m_items.isEmpty())return;
+    for(int checked=0;checked<m_items.size();++checked)
+    {
+        if(m_geometryWarmIndex>=m_items.size())m_geometryWarmIndex=0;
+        TunnelSectionItem* item=m_items[m_geometryWarmIndex++];
+        if(item->geometryReady() || item->geometryPending())continue;
+        // 空闲预热只放入有界共享缓存，不让全工程图层持有像素引用。
+        hnRoadBrowseCache::instance()->request(item->getSource()->getDbPath(),item->getSource()->totalSize(),
+            AsyncImageLoader::instance()->brightness(),this,[](const QPixmap&) {},30);
+        item->requestGeometry(30);return;
+    }
+    m_geometryWarmTimer.stop();
+}
+
+// 仅暴露通用绘制状态，业务方案和病害筛选仍由宿主负责。
+bool TiledGraphicsView::hasPendingDrawing() const
+{
+    return m_defaultDrawTool && m_defaultDrawTool->hasPendingPoints();
+}
+bool TiledGraphicsView::viewportEvent(QEvent* event)
+{
+	if (event->type() == QEvent::UngrabMouse && m_defaultDrawTool && m_defaultDrawTool->isFreehandDrawing())
+	{
+		m_currentTool->cancelDrawing();
+	}
+	return QGraphicsView::viewportEvent(event);
+}
+void TiledGraphicsView::focusOutEvent(QFocusEvent* event)
+{
+	if (m_defaultDrawTool && m_defaultDrawTool->isFreehandDrawing())
+	{
+		m_currentTool->cancelDrawing();
+	}
+	QGraphicsView::focusOutEvent(event);
+}
+void TiledGraphicsView::scheduleHudUpdate()
+{
+    if (!m_hudTimer.isActive()) m_hudTimer.start();
+}
+void TiledGraphicsView::waitForImageIo()
+{
+    AsyncImageLoader::instance()->cancelRequests(this);
+    AsyncImageLoader::instance()->waitForIdle();
+}
+double TiledGraphicsView::displayScale() const
+{
+    // QGraphicsView 变换以逻辑像素计量，乘设备像素比后得到原图像素对应的物理像素数。
+    return qAbs(transform().m11()) * devicePixelRatioF();
+}
+void TiledGraphicsView::setHighResolutionThreshold(double percent)
+{
+    // 显式设置物理比例时，普通数据库视图也按设备像素比换算逻辑阈值。
+    // 允许旧配置迁移后的精确门槛；非法值回到默认 25%。
+    if (!qIsFinite(percent)) percent = 25.0;
+    m_dHighResolutionThreshold = qBound(0.0, percent, 100.0);
+    m_bExplicitThreshold = true;
+    updateVisibleTiles();
+}
+double TiledGraphicsView::highResolutionThreshold() const
+{
+    return m_dHighResolutionThreshold;
+}
+double TiledGraphicsView::highResolutionThresholdForLevel(int level) const
+{
+    const double thresholds[] = {100.0, 75.0, 50.0, 35.0, 25.0, 15.0, 10.0, 5.0, 1.0, 0.0};
+    return thresholds[qBound(1, level, 10) - 1];
+}
+void TiledGraphicsView::setDrawingGeometry(DrawShape shapeType, bool freehandLine)
+{
+	const bool useFreehand = shapeType == Shape_Line && freehandLine;
+	if (m_curDrawShape != shapeType || m_freehandLine != useFreehand)
+	{
+		m_curDrawShape = shapeType;
+		m_freehandLine = useFreehand;
+		startDrawingDefect(shapeType);
+	}
+
+}
+QPixmap TiledGraphicsView::exportRegionData(const QRectF& sceneRect, ExportQuality quality, bool drawDefects, int maximumEdge)
+{
+	if (sceneRect.isEmpty() || m_items.isEmpty()) return QPixmap();
+
+	QSize targetSize(qCeil(sceneRect.width()), qCeil(sceneRect.height()));
+	if (maximumEdge > 0 && (targetSize.width() > maximumEdge || targetSize.height() > maximumEdge))
+	{
+		targetSize.scale(maximumEdge, maximumEdge, Qt::KeepAspectRatio);
+		targetSize = targetSize.expandedTo(QSize(1, 1));
+	}
+	/*if (targetSize.width() > 16384 || targetSize.height() > 16384) {
+
+	targetSize.scale(16384, 16384, Qt::KeepAspectRatio);
+	}*/
+	//QImage resultImage(targetSize, QImage::Format_ARGB32_Premultiplied);
+	QImage resultImage(targetSize, QImage::Format_RGB888);
+	resultImage.fill(Qt::white);
+
+	QPainter painter(&resultImage);
+	painter.setRenderHint(QPainter::Antialiasing, false);
+	painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
+
+	painter.setWindow(sceneRect.toRect());
+	painter.setViewport(resultImage.rect());
+
+	for (TunnelSectionItem* item : m_items) {
+		QRectF itemRect = item->sceneBoundingRect();
+		if (!sceneRect.intersects(itemRect)) continue;
+		AbstractTileSource* source = item->getSource();
+        if(item->hasLaneAlignment() || (source && source->tileGeometry()->isVariable())){item->renderAlignedRegion(&painter,sceneRect,quality==Export_Thumbnail);continue;}
+
+		if (quality == Export_Thumbnail) {
+            const QRectF target = sceneRect.intersected(itemRect);
+            const QRectF local = item->mapRectFromScene(target);
+            source->drawThumbnailRegion(&painter, local, target);
+		}
+		else {
+			int tSize = item->getTileSize();
+			QRectF localIntersect = item->mapRectFromScene(sceneRect.intersected(itemRect));
+			int startCol = qMax(0, qFloor(localIntersect.left() / tSize));
+			int endCol = qFloor(localIntersect.right() / tSize);
+			int startRow = qMax(0, qFloor(localIntersect.top() / tSize));
+			int endRow = qFloor(localIntersect.bottom() / tSize);
+
+
+			QString connName = QUuid::createUuid().toString();
+			{
+				QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", connName);
+				db.setDatabaseName(source->getDbPath());
+				db.setConnectOptions("QSQLITE_OPEN_READONLY");
+				if (db.open()) {
+					QSqlQuery query(db);
+					// 准备好查询语句，下面直接绑坐标，速度极快
+					query.prepare("SELECT data FROM tiles WHERE col = ? AND row = ?");
+
+					for (int r = startRow; r <= endRow; ++r) {
+						for (int c = startCol; c <= endCol; ++c) {
+
+							query.bindValue(0, c);
+							query.bindValue(1, r);
+
+							// 如果查到了这条数据
+							if (query.exec() && query.next()) {
+								QByteArray imgData = query.value(0).toByteArray();
+								// 内存解码
+								QImage tile = QImage::fromData(imgData, "JPG");
+								if (tile.isNull()) continue;
+
+								QRectF tileSceneRect(
+									itemRect.x() + c * tSize,
+									itemRect.y() + r * tSize,
+									tile.width(),
+									tile.height()
+								);
+								painter.drawImage(tileSceneRect, tile);
+							}
+						}
+					}
+				}
+				else {
+
+				}
+			}
+			QSqlDatabase::removeDatabase(connName);
+		}
+	}
+
+	// =========================================================
+	// 绘制矢量病害层
+	// =========================================================
+	if (drawDefects) {
+		painter.setRenderHint(QPainter::Antialiasing);
+		painter.setRenderHint(QPainter::SmoothPixmapTransform);
+		// 1. 隐藏隧道底图
+		for (TunnelSectionItem* item : m_items) {
+			item->hide();
+		}
+
+		// ?? 2. 核心修复：临时抽走 Scene 的“黑背景”，防止它覆盖我们拼好的图片！
+		QBrush oldBgBrush = m_scene->backgroundBrush();
+		m_scene->setBackgroundBrush(Qt::NoBrush);
+
+		// 3. 充当翻译官：统一两边的坐标系
+		painter.setWindow(0, 0, targetSize.width(), targetSize.height());
+		painter.setViewport(resultImage.rect());
+
+		// 4. 画病害！此时因为背景是 NoBrush，病害会直接以透明底盖在我们的图片上
+		m_scene->render(&painter, resultImage.rect(), sceneRect);
+
+		// ?? 5. 打扫战场：把背景色和底图全还给界面，做到神不知鬼不觉
+		m_scene->setBackgroundBrush(oldBgBrush);
+		for (TunnelSectionItem* item : m_items) {
+			item->show();
+		}
+	}
+
+	painter.end();
+	return QPixmap::fromImage(resultImage);
+}
+void TiledGraphicsView::resetTileSchedule()
+{
+    // 场景释放前停止异步定位和预热，避免旧图层指针进入下一帧。
+    m_scheduledItems.clear();
+    m_maxTileSize = 1;
+    m_scheduleCenterValid = false;
+    m_hudTimer.stop();
+    if (!m_debounceTimer) return;
+    m_debounceTimer->stop();
+    hnRoadBrowseCache::instance()->cancel(this);
+    m_navigationIdleTimer.stop();m_geometryWarmTimer.stop();m_pendingFocus.clear();
+    m_navigationMoving=false;m_navigationGesture=false;m_geometryWarmIndex=0;
+}
+
+void TiledGraphicsView::databaseFocusOnPosition(const QPointF& scenePos, double targetScale)
+{
+    if(m_asyncRoadNavigation)noteNavigation();
+
+	// 1. 如果指定了缩放级别，先应用缩放
+	if (targetScale > 0) {
+		// [限制上下限逻辑] 保持和你 wheelEvent 里一样的逻辑
+		double minScale = getFitScale();
+		double maxScale = 5.0;
+		if (targetScale < minScale) targetScale = minScale;
+		if (targetScale > maxScale) targetScale = maxScale;
+
+		resetTransform();
+		scale(targetScale, targetScale);
+		m_currentScale = targetScale;
+	}
+
+	// 自动计算滚动条并居中目标点！
+	centerOn(scenePos);
+
+
+	// ??直接问 Scene 谁在这个点上，不用自己遍历 list
+	// items() 返回的是 Z 值从上到下的列表，第一个通常就是最上面的
+	QList<QGraphicsItem*> items = m_scene->items(scenePos);
+	TunnelSectionItem* hoverItem = nullptr;
+	for (auto item : items) {
+		// 使用 dynamic_cast 确认是不是我们要找的切片层
+		hoverItem = dynamic_cast<TunnelSectionItem*>(item);
+		if (hoverItem && hoverItem->originalRect().contains(hoverItem->originalLocal(hoverItem->mapFromScene(scenePos)))) break;
+        hoverItem=nullptr;
+	}
+
+	// 3. 发送坐标信号给外部 HUD
+	if (hoverItem) {
+		QPointF localPos = hoverItem->originalLocal(hoverItem->mapFromScene(scenePos));
+		emit sigCursorInfoChanged(
+			hoverItem->getImageName(),
+			(int)localPos.x(),
+			(int)localPos.y()
+		);
+	}
+	else {
+		emit sigCursorInfoChanged("", 0, 0);
+	}
+
+	// 3. 强制触发一次高清切片加载和 LOD 刷新
+	updateVisibleTiles();
+}
+
+void TiledGraphicsView::databaseUpdateHUD()
+{
+    int nLoadedTiles = 0;
+    bool bVisibleImage = false;
+    bool bOriginalReady = true;
+    QRectF visibleRect = mapToScene(viewport()->rect()).boundingRect();
+    for (TunnelSectionItem* item : m_scheduledItems)
+    {
+        nLoadedTiles += item->getLoadedTileCount();
+        if (!item->sceneBoundingRect().intersects(visibleRect)) continue;
+        bVisibleImage = true;
+        if (!item->isOriginalRegionReady(visibleRect)) bOriginalReady = false;
+    }
+    QString qstrQuality = QStringLiteral(u"\u9884\u89c8");
+    if (bVisibleImage && displayScale() * 100.0 >= m_dHighResolutionThreshold)
+    {
+        qstrQuality = QStringLiteral(u"\u539f\u56fe\u52a0\u8f7d\u4e2d");
+        if (bOriginalReady) qstrQuality = QStringLiteral(u"\u9ad8\u6e05\uff08\u539f\u56fe\uff09");
+    }
+    // 卷帘两侧均需加载完成，避免仅根据基准图误报高清。
+    if (m_curtainEnabled && qstrQuality == QStringLiteral(u"\u9ad8\u6e05\uff08\u539f\u56fe\uff09"))
+    {
+        int nCurtainLoaded = 0;
+        for (int frameIndex : m_curtainNeededFrames)
+            nCurtainLoaded += m_compareCurtainFrames[frameIndex].loadedTiles.size();
+        if (!m_curtainPendingTiles.isEmpty() || nCurtainLoaded < m_curtainNeededTiles.size())
+            qstrQuality = QStringLiteral(u"\u539f\u56fe\u52a0\u8f7d\u4e2d");
+    }
+    QString qstrThreshold = QStringLiteral(u"\u6253\u5f00\u5373\u52a0\u8f7d");
+    if (m_dHighResolutionThreshold > 0.0)
+        qstrThreshold = QStringLiteral("%1%").arg(m_dHighResolutionThreshold, 0, 'f', 1);
+    QString qstrStats = QStringLiteral(u"\u7ed8\u5236\u6a21\u5f0f: %1 | \u5207\u7247: %2 | \u7f29\u653e: %3% | \u753b\u8d28: %4 | \u539f\u56fe\u95e8\u69db: %5")
+        .arg(DrawModelStr).arg(nLoadedTiles).arg(displayScale() * 100.0, 0, 'f', 1).arg(qstrQuality).arg(qstrThreshold);
+    emit sigStatsUpdated(qstrStats);
+}
+
+void TiledGraphicsView::databaseScrollContentsBy(int dx, int dy)
+{
+	QGraphicsView::scrollContentsBy(dx, dy);
+	if (horizontalScrollBar()->isSliderDown() || verticalScrollBar()->isSliderDown())
+	{
+		m_debounceTimer->start();
+		return;
+	}
+
+	// 触发防抖更新 (LOD 计算)
+	m_debounceTimer->start();
+}
+
+void TiledGraphicsView::databaseResizeEvent(QResizeEvent* event)
+{
+	QGraphicsView::resizeEvent(event);
+
+	if (m_curtainLinePosition < 0) {
+		m_curtainLinePosition = (m_curtainOrientation == CurtainOrientation::Vertical)
+			? viewport()->width() / 2 : viewport()->height() / 2;
+	}
+	else {
+		const int maxPosition = (m_curtainOrientation == CurtainOrientation::Vertical)
+			? viewport()->width() : viewport()->height();
+		m_curtainLinePosition = qBound(0, m_curtainLinePosition, maxPosition);
+	}
+
+	double minScale = getFitScale();
+	if (m_currentScale < minScale || qAbs(m_currentScale - minScale) < 0.001) {
+		resetTransform();
+		scale(minScale, minScale);
+		m_currentScale = minScale;
+	}
+	updateVisibleTiles();
+}
+
+void TiledGraphicsView::databaseWheelEvent(QWheelEvent* event) {
+	// ---------------------------------------------------------
+	// ?? 1. 缩放逻辑 (Ctrl + 滚轮)
+	// ---------------------------------------------------------
+	if (event->modifiers() & Qt::ControlModifier) {
+
+        const int angle=event->angleDelta().y();
+        if(angle!=0)applyZoom(angle>0?1.15:1.0/1.15,QGraphicsView::AnchorUnderMouse);
+
+		event->accept();
+		return;
+	}
+
+	// 2. 滚动逻辑 (修复 Shift 支持)
+	int delta = event->angleDelta().y();
+	if (delta == 0) return;
+
+	// 获取 Shift 键状态
+	bool isShiftPressed = (event->modifiers() & Qt::ShiftModifier);
+
+	if (m_orientation == LayoutOrientation::Vertical) {
+		// === 纵向模式 (地铁) ===
+		if (isShiftPressed) {
+			// Shift: 滚水平条 (左右看)
+			horizontalScrollBar()->setValue(horizontalScrollBar()->value() - delta);
+		}
+		else {
+			// 普通: 滚垂直条 (上下跑里程)
+			verticalScrollBar()->setValue(verticalScrollBar()->value() - delta);
+		}
+	}
+	else {
+		// === 横向模式 (公路) ===
+		if (isShiftPressed) {
+			// ?? 修复点：Shift -> 滚垂直条 (上下看墙壁)
+			verticalScrollBar()->setValue(verticalScrollBar()->value() - delta);
+		}
+		else {
+			// 普通: 滚水平条 (左右跑里程)
+			horizontalScrollBar()->setValue(horizontalScrollBar()->value() - delta);
+		}
+	}
+	if (m_currentTool) m_defaultDrawTool->updateFreehandViewport();
+	event->accept();
+}
+
+void TiledGraphicsView::databaseKeyPressEvent(QKeyEvent* event) {
+	if (m_defaultDrawTool && m_currentTool == m_defaultDrawTool && m_defaultDrawTool->isFreehandDrawing())
+	{
+		if (event->key() == Qt::Key_Escape || event->matches(QKeySequence::Undo))
+		{
+			m_currentTool->cancelDrawing();
+			event->accept();
+			return;
+		}
+
+		switch (event->key())
+		{
+		case Qt::Key_PageUp: case Qt::Key_PageDown:
+		case Qt::Key_Left: case Qt::Key_Right: case Qt::Key_Up: case Qt::Key_Down:
+		case Qt::Key_W: case Qt::Key_A: case Qt::Key_S: case Qt::Key_D:
+			break;
+		default:
+			event->accept();
+			return;
+		}
+	}
+
+	// 如果外部禁用了导航（比如正在输入文字，或处于编辑模式），直接透传给父类
+	if (!m_enableKeyNav) {
+		QGraphicsView::keyPressEvent(event);
+		return;
+	}
+    if(event->key()==Qt::Key_PageUp || event->key()==Qt::Key_PageDown)
+    {
+        applyZoom(event->key()==Qt::Key_PageUp?1.15:1.0/1.15,QGraphicsView::AnchorViewCenter);
+        event->accept();return;
+    }
+
+	// 小优化：处理 Shift 加速
+	int speed = m_scrollSpeed;
+	bool isShift = (event->modifiers() & Qt::ShiftModifier);
+	if (isShift) {
+		speed *= 4;
+		m_isFastScrolling = true; // ?? 进入飙车模式
+	}
+
+
+	switch (event->key()) {
+	case Qt::Key_C:
+		// TODO 卷帘分析新增：只有已加载对比期时 C 键才接管，避免破坏旧键盘逻辑。
+		if (!m_compareCurtainFrames.isEmpty()) {
+			setCurtainCompareEnabled(!m_curtainEnabled);
+			event->accept();
+			return;
+		}
+		break;
+	case Qt::Key_Space:
+		resetToFit();   // 调用之前封装好的公有槽函数
+		event->accept(); // 标记事件已处理，防止传递给父类导致冲突
+		break;
+	case Qt::Key_W:
+	case Qt::Key_Up:
+		// W 键：只减小垂直滚动条 (向上)
+		verticalScrollBar()->setValue(verticalScrollBar()->value() - speed);
+		event->accept();
+		break;
+
+	case Qt::Key_S:
+	case Qt::Key_Down:
+		// S 键：只增加垂直滚动条 (向下)
+		verticalScrollBar()->setValue(verticalScrollBar()->value() + speed);
+		event->accept();
+		break;
+
+	case Qt::Key_A:
+	case Qt::Key_Left:
+		// A 键：只减小水平滚动条 (向左)
+		horizontalScrollBar()->setValue(horizontalScrollBar()->value() - speed);
+		event->accept();
+		break;
+
+	case Qt::Key_D:
+	case Qt::Key_Right:
+		// D 键：只增加水平滚动条 (向右)
+		horizontalScrollBar()->setValue(horizontalScrollBar()->value() + speed);
+		event->accept();
+		break;
+
+	default:
+		QGraphicsView::keyPressEvent(event);
+		break;
+	}
+
+
+	//  如果是快速滚动，不要立即触发重绘逻辑，或者只做轻量级更新
+	if (!isShift) {
+		// 普通移动，照常处理
+		QGraphicsView::keyPressEvent(event);
+	}
+	else {
+		// 飙车模式下，我们 accept 事件，让滚动条动，但暂时不让 View 疯狂加载
+		event->accept();
+	}
+	if (m_currentTool) m_defaultDrawTool->updateFreehandViewport();
+}
+
+void TiledGraphicsView::databaseKeyReleaseEvent(QKeyEvent* event)
+{
+	if (event->key() == Qt::Key_Shift) {
+		m_isFastScrolling = false; // ?? 飙车结束
+
+								   // 立即触发一次全量加载，把高清图刷出来
+		updateVisibleTiles();
+	}
+
+	QGraphicsView::keyReleaseEvent(event);
+}
+
+void TiledGraphicsView::databaseMouseMoveEvent(QMouseEvent* event)
+{
+	if (!m_isPanning && m_currentTool && m_currentTool == m_defaultDrawTool && m_defaultDrawTool->isFreehandDrawing())
+	{
+		if ((event->buttons() & Qt::LeftButton) && viewport()->rect().contains(event->pos()))
+		{
+			m_currentTool->handleMouseMove(mapToScene(event->pos()));
+		}
+		else
+		{
+			m_currentTool->cancelDrawing();
+		}
+		event->accept();
+		return;
+	}
+    if(m_asyncRoadNavigation && m_currentMode==Mode_Browse && !m_isDraggingDefects && !m_laneAlignmentPicking
+        && !m_laneAlignmentEditing && !m_isDraggingCurtain && (event->buttons() & (Qt::LeftButton|Qt::MiddleButton)))
+    { m_navigationGesture=true;noteNavigation(); }
+	QPointF scensPos = mapToScene(event->pos());
+
+	if (m_isDraggingCurtain) {
+		m_curtainLinePosition = (m_curtainOrientation == CurtainOrientation::Vertical)
+			? qBound(0, event->pos().x(), viewport()->width())
+			: qBound(0, event->pos().y(), viewport()->height());
+		updateCurtainCompareResources();
+		viewport()->update();
+		event->accept();
+		return;
+	}
+
+	if (m_curtainEnabled && m_currentMode == Mode_Browse
+		&& event->buttons() == Qt::NoButton && isNearCurtainLine(event->pos())) {
+		setCursor(m_curtainOrientation == CurtainOrientation::Vertical
+			? Qt::SplitHCursor : Qt::SplitVCursor);
+		event->accept();
+		return;
+	}
+
+	if (m_currentMode == Mode_ExportBox && m_exportBoxItem)
+	{
+		QRectF boxRect(0, 0, exportBoxSize, exportBoxSize);
+		boxRect.moveCenter(scensPos);
+		m_exportBoxItem->setRect(boxRect);
+	}
+	// ?? 1. 处理中键拖拽
+	if (m_isPanning) {
+		// 计算鼠标移动的差值
+		int dx = event->pos().x() - m_lastMousePos.x();
+		int dy = event->pos().y() - m_lastMousePos.y();
+
+		// 拨动滚动条 (方向相反，鼠标往右划，内容往右走，滚动条其实是往左减)
+		horizontalScrollBar()->setValue(horizontalScrollBar()->value() - dx);
+		verticalScrollBar()->setValue(verticalScrollBar()->value() - dy);
+		// 更新坐标
+		m_lastMousePos = event->pos();
+		event->accept();
+		return;
+	}
+
+	// ?? 绘图模式拦截：让工具画出跟随的虚线
+	if (m_currentMode == Mode_Draw && m_currentTool) {
+		QPointF scenePos = mapToScene(event->pos());
+		m_currentTool->handleMouseMove(scenePos);
+	}
+	// ?? 3. 核心引擎：自定义病害集群精准拖拽！
+	// ==========================================
+	// 如果左键按下并处于拖拽状态，接管坐标换算
+	if (m_isDraggingDefects) {
+		QPointF currentScenePos = mapToScene(event->pos());
+		// 计算鼠标在真实的物理世界里移动了多少距离
+		QPointF delta = currentScenePos - m_lastDragScenePos;
+
+		// 让所有被选中的病害跟着走，指哪打哪，绝对不乱飘！
+		for (QGraphicsItem* item : m_scene->selectedItems()) {
+			if (DefectShapeItem* defect = dynamic_cast<DefectShapeItem*>(item)) {
+				defect->setPos(defect->pos() + delta);
+			}
+		}
+
+		m_lastDragScenePos = currentScenePos; // 更新坐标
+		event->accept();
+		return; //
+	}
+	// ==========================================
+	// ?? 4. 浏览模式下的光标“雷达反馈”
+	// ==========================================
+	// 只有在没按任何鼠标键（纯移动探测）时，才触发嗅探
+	if (m_currentMode == Mode_Browse && event->buttons() == Qt::NoButton) {
+
+		// 调用我们强大的动态物理雷达探测器
+		QList<QGraphicsItem*> items = getVisualItems(event->pos());
+
+		bool hoverOnDefect = false;
+		for (auto item : items) {
+			if (dynamic_cast<DefectShapeItem*>(item)) {
+				hoverOnDefect = true;
+				break; // 只要探测到范围里有病害，立刻标记
+			}
+		}
+
+		// ?? 动态切换光标：碰到病害变“点击小手??”，离开变“普通箭头↖”
+		if (hoverOnDefect) {
+			setCursor(Qt::PointingHandCursor);
+		}
+		else {
+			setCursor(Qt::ArrowCursor);
+		}
+	}
+
+
+
+
+	QGraphicsView::mouseMoveEvent(event);
+
+	// 1. 获取鼠标在 Scene 中的坐标
+	QPointF scenePos = mapToScene(event->pos());
+
+	// ??直接问 Scene 谁在这个点上，不用自己遍历 list
+	// items() 返回的是 Z 值从上到下的列表，第一个通常就是最上面的
+	QList<QGraphicsItem*> items = m_scene->items(scenePos);
+	TunnelSectionItem* hoverItem = nullptr;
+	for (auto item : items) {
+		// 使用 dynamic_cast 确认是不是我们要找的切片层
+		hoverItem = dynamic_cast<TunnelSectionItem*>(item);
+		if (hoverItem && hoverItem->originalRect().contains(hoverItem->originalLocal(hoverItem->mapFromScene(scenePos)))) break;
+        hoverItem=nullptr;
+	}
+
+	// 3. 发送坐标信号给外部 HUD
+	if (hoverItem) {
+		QPointF localPos = hoverItem->originalLocal(hoverItem->mapFromScene(scenePos));
+		QString info = QString::fromLocal8Bit("图名: %1 | 坐标: (%2, %3)")
+			.arg(hoverItem->getImageName())
+			.arg((int)localPos.x())
+			.arg((int)localPos.y());
+		emit sigCursorInfoChanged(
+			hoverItem->getImageName(),
+			(int)localPos.x(),
+			(int)localPos.y()
+		);
+	}
+	else {
+		emit sigCursorInfoChanged("", 0, 0);
+	}
+}
+
+void TiledGraphicsView::databaseMousePressEvent(QMouseEvent* event)
+{
+	if (event->button() != Qt::MiddleButton && m_currentTool && m_currentTool == m_defaultDrawTool && m_defaultDrawTool->isFreehandDrawing())
+	{
+		if (event->button() == Qt::RightButton) m_currentTool->cancelDrawing();
+		event->accept();
+		return;
+	}
+
+    if(m_laneAlignmentEditing && !m_laneAlignmentPicking && event->button()==Qt::LeftButton){event->accept();return;}
+
+    if (m_laneAlignmentPicking && event->button()==Qt::LeftButton)
+    {
+        const QPointF point=mapToScene(event->pos());
+        const QList<QGraphicsItem*> candidates=m_scene->items(point);
+        for(QGraphicsItem* candidate : candidates)
+        {
+            TunnelSectionItem* item=dynamic_cast<TunnelSectionItem*>(candidate);
+            if(!item)continue;
+            const QPointF source=item->originalLocal(item->mapFromScene(point));
+            if(!item->originalRect().contains(source))continue;
+            emit sigLaneAlignmentPoint(item->getImageName(),source,item->laneAt(source.y()));break;
+        }
+        event->accept();return;
+    }
+
+	// 1. 中键拖拽背景
+	if (event->button() == Qt::MiddleButton) {
+		if (m_currentTool && m_currentTool == m_defaultDrawTool && m_defaultDrawTool->isFreehandDrawing())
+		{
+			m_defaultDrawTool->pauseFreehandSampling();
+		}
+		m_isPanning = true;
+		m_lastMousePos = event->pos();
+		setCursor(Qt::ClosedHandCursor);
+		event->accept();
+		return;
+	}
+	if (m_dxfMeasureEnabled)
+	{
+		if (event->button() == Qt::LeftButton)
+		{
+			emit sigDxfMeasurePoint(mapToScene(event->pos()));
+			event->accept();
+			return;
+		}
+		if (event->button() == Qt::RightButton)
+		{
+			m_dxfMeasureEnabled = false;
+			event->accept();
+			return;
+		}
+	}
+
+	// 2. 绘图模式
+	if (m_currentMode == Mode_Draw && m_currentTool) {
+		if (!(m_freehandLine && m_isPanning && event->button() == Qt::LeftButton))
+		{
+			m_currentTool->handleMousePress(mapToScene(event->pos()), event->button());
+		}
+		event->accept();
+		return;
+	}
+
+	if (m_curtainEnabled && m_currentMode == Mode_Browse
+		&& event->button() == Qt::LeftButton && isNearCurtainLine(event->pos())) {
+		m_isDraggingCurtain = true;
+		setCursor(m_curtainOrientation == CurtainOrientation::Vertical
+			? Qt::SplitHCursor : Qt::SplitVCursor);
+		event->accept();
+		return;
+	}
+	if (m_currentMode == Mode_ExportBox && event->button() == Qt::RightButton)
+	{
+		if (m_exportBoxItem)
+		{
+			QRectF exprotRect = m_exportBoxItem->rect();
+
+			QPixmap resultpix = exportRegionData(exprotRect, Export_HighRes, false);
+			if (!resultpix.isNull())
+			{
+				emit sigRegionExported(resultpix);
+			}
+		}
+		event->accept();
+		return;
+	}
+
+	if (m_currentMode == Mode_Browse && event->button() == Qt::LeftButton)
+	{
+		if (event->modifiers() & Qt::ShiftModifier) {
+			setDragMode(QGraphicsView::RubberBandDrag);
+			QGraphicsView::mousePressEvent(event);
+			return;
+		}
+		else {
+			setDragMode(QGraphicsView::NoDrag);
+
+			QList<QGraphicsItem*> items = getVisualItems(event->pos());
+			DefectShapeItem* hitDefect = nullptr;
+			for (auto item : items) {
+				if (DefectShapeItem* defect = dynamic_cast<DefectShapeItem*>(item)) {
+					hitDefect = defect;
+					break;
+				}
+			}
+
+			if (hitDefect && (hitDefect->m_elementType != Type_SPRINGING_LOC || m_tunnelLocationMoveEnabled)) {
+				if (!hitDefect->isSelected()) {
+					m_scene->clearSelection();
+					hitDefect->setSelected(true);
+				}
+				// ?? 核心开启：激活我们自己的上帝拖拽引擎！
+				m_isDraggingDefects = true;
+				m_lastDragScenePos = mapToScene(event->pos());
+				event->accept();
+				return;
+			}
+			else {
+				m_scene->clearSelection();
+			}
+		}
+	}
+
+	if (event->button() == Qt::RightButton) {
+		QList<QGraphicsItem*> items = getVisualItems(event->pos());
+		emit sigContextMenuRequested(event->globalPos(), items);
+		event->accept();
+		return;
+	}
+
+	QGraphicsView::mousePressEvent(event);
+}
+
+void TiledGraphicsView::databaseMouseReleaseEvent(QMouseEvent* event)
+{
+	if (m_currentMode == Mode_Draw && m_freehandLine && event->button() == Qt::LeftButton && m_currentTool)
+	{
+		if (m_isPanning && m_currentTool == m_defaultDrawTool && m_defaultDrawTool->isFreehandDrawing())
+		{
+			m_isPanning = false;
+			setCursor(Qt::CrossCursor);
+		}
+		if (viewport()->rect().contains(event->pos()))
+		{
+			m_currentTool->handleMouseRelease(mapToScene(event->pos()), event->button());
+		}
+		else
+		{
+			m_currentTool->cancelDrawing();
+		}
+		event->accept();
+		return;
+	}
+
+    if(m_asyncRoadNavigation && (event->button()==Qt::LeftButton || event->button()==Qt::MiddleButton))
+    { m_navigationGesture=false;m_navigationIdleTimer.start(); }
+    if(m_laneAlignmentEditing && event->button()==Qt::LeftButton){event->accept();return;}
+
+	if (m_isDraggingCurtain && event->button() == Qt::LeftButton) {
+		m_isDraggingCurtain = false;
+		setCursor(Qt::ArrowCursor);
+		updateCurtainCompareResources();
+		event->accept();
+		return;
+	}
+
+	if (m_isDraggingDefects && event->button() == Qt::LeftButton) {
+		m_isDraggingDefects = false;
+
+		// 遍历所有选中的兄弟，挨个结算最终坐标写入数据库
+		for (QGraphicsItem* item : m_scene->selectedItems()) {
+			if (DefectShapeItem* defect = dynamic_cast<DefectShapeItem*>(item)) {
+				defect->finalizeMove();
+			}
+		}
+		event->accept();
+		return;
+	}
+
+	//  必须在最前面调用父类，让 Qt 引擎优先结算框选逻辑
+	QGraphicsView::mouseReleaseEvent(event);
+
+	//  松开中键
+	if (event->button() == Qt::MiddleButton) {
+		m_isPanning = false;
+
+
+		if (m_currentMode == Mode_Browse) {
+			setCursor(Qt::ArrowCursor);
+		}
+		else {
+			setCursor(Qt::CrossCursor);
+		}
+		event->accept();
+		return;
+	}
+
+	// ==========================================
+	//   浏览模式松开左键：结算并抛出框选结果
+	// ==========================================
+	if (m_currentMode == Mode_Browse && event->button() == Qt::LeftButton)
+	{
+		if (dragMode() == QGraphicsView::RubberBandDrag) {
+
+			QList<QGraphicsItem*> allSelected = m_scene->selectedItems();
+			QList<DefectShapeItem*> selectedDefects;
+
+			for (auto item : allSelected) {
+				if (DefectShapeItem* defect = dynamic_cast<DefectShapeItem*>(item)) {
+
+					if (defect->m_elementType != Type_Disease)
+					{
+						item->setSelected(false);
+						continue;
+					}
+					selectedDefects.append(defect);
+				}
+				else {
+					item->setSelected(false);
+				}
+			}
+
+			// 发送信号给 MainWindow
+			if (!selectedDefects.isEmpty()) {
+
+				QTimer::singleShot(0, this, [this, selectedDefects]() {
+					emit sigDefectsSelected(selectedDefects);
+				});
+			}
+		}
+		setDragMode(QGraphicsView::NoDrag);
+	}
+}
+
+void TiledGraphicsView::databasePaintEvent(QPaintEvent* event)
+{
+    // 在绘制前按相交图段实际已加载的原图字节调整预算，移动期间保留尚未卸载的背景。
+    hnTextureViewportWidget* pViewport = dynamic_cast<hnTextureViewportWidget*>(viewport());
+    if (pViewport)
+    {
+        qint64 nImageBytes = 0;
+        qint64 nVisibleBytes = 0;
+        // 纹理需求取决于已调度的图段，不依赖公路异步导航；不在绘制中加载网格。
+        if (!m_scheduledItems.isEmpty())
+        {
+            QRectF visibleRect = mapToScene(viewport()->rect()).boundingRect();
+            for (TunnelSectionItem* pItem : m_scheduledItems)
+            {
+                if (!pItem->sceneBoundingRect().intersects(visibleRect)) continue;
+                nImageBytes += pItem->residentBytes();
+                // 边缘瓦片可能不足整块，按已有网格的实际行列边界估算整屏原图需求。
+                if (!pItem->geometryReady()) continue;
+                QRectF local = pItem->sourceVisibleRect(pItem->mapFromScene(visibleRect).boundingRect());
+                if (pItem->getSource()->isHMirrored()) local.moveLeft(pItem->originalRect().width() - local.right());
+                if (pItem->getSource()->isVMirrored()) local.moveTop(pItem->originalRect().height() - local.bottom());
+                QSharedPointer<TileDatabaseGeometry> grid = pItem->cachedGeometry();
+                int nLeft, nRight, nTop, nBottom;
+                if (!grid->range(local, nLeft, nRight, nTop, nBottom)) continue;
+                qint64 nWidth = grid->columnStart(nRight + 1) - grid->columnStart(nLeft);
+                qint64 nHeight = grid->rowStart(nBottom + 1) - grid->rowStart(nTop);
+                nVisibleBytes += nWidth * nHeight * 4;
+            }
+        }
+        if (nImageBytes == 0) nVisibleBytes = 0;
+        pViewport->setTextureDemand(nImageBytes, nVisibleBytes);
+    }
+    if (!m_tileTraceEnabled)
+    {
+        QGraphicsView::paintEvent(event);
+        return;
+    }
+    QElapsedTimer timer;
+    timer.start();
+    QGraphicsView::paintEvent(event);
+    const qint64 elapsed = timer.elapsed();
+    ++m_frameCount;
+    m_paintTotalMs += elapsed;
+    m_paintMaxMs = qMax(m_paintMaxMs, elapsed);
+    if (m_perfTimer.elapsed() >= 1000)
+    {
+        int loaded = 0;
+        int visible = 0;
+        qint64 residentBytes = 0;
+        const QRectF rect = mapToScene(viewport()->rect()).boundingRect();
+        for (TunnelSectionItem* item : m_items)
+        {
+            loaded += item->getLoadedTileCount();
+            visible += item->visibleTileCount(rect);
+            residentBytes += item->residentBytes();
+        }
+        // 绘制耗时不包含 GPU 完成/垂直同步，不能把它直接当成真实交互 FPS。
+        RoadLoadTrace::begin(QString(), QStringLiteral("[HN_TILE][PAINT]"),
+            QStringLiteral("frames=%1 paintMs=%2 maxPaintMs=%3 loaded=%4 visibleNeeded=%5 residentMiB=%6")
+            .arg(m_frameCount).arg(m_paintTotalMs).arg(m_paintMaxMs).arg(loaded).arg(visible).arg(residentBytes / (1024 * 1024)));
+        m_frameCount = 0;
+        m_paintTotalMs = 0;
+        m_paintMaxMs = 0;
+        m_perfTimer.restart();
+    }
+}
+
+void TiledGraphicsView::databaseUpdateVisibleTiles()
+{
+    const QRectF visibleSceneRect = mapToScene(viewport()->rect()).boundingRect();
+    const QPointF center = visibleSceneRect.center();
+    const QPointF movement = m_scheduleCenterValid ? center - m_lastScheduleCenter : QPointF();
+    m_lastScheduleCenter = center;
+    m_scheduleCenterValid = true;
+    m_currentScale = transform().m11();
+
+    // 缩略图仍提前 1.5 屏；高清按切片尺寸主动预加载一圈。
+    const QRectF thumbnailRect = visibleSceneRect.adjusted(-visibleSceneRect.width() * 1.5,
+        -visibleSceneRect.height() * 1.5, visibleSceneRect.width() * 1.5, visibleSceneRect.height() * 1.5);
+    QSet<TunnelSectionItem*> candidates;
+    const QRectF queryRect = thumbnailRect.adjusted(-m_maxTileSize,-m_maxTileSize,m_maxTileSize,m_maxTileSize);
+    for (QGraphicsItem* graphicsItem : m_scene->items(queryRect,Qt::IntersectsItemBoundingRect))
+    {
+        TunnelSectionItem* item = dynamic_cast<TunnelSectionItem*>(graphicsItem);
+        if (item) candidates.insert(item);
+    }
+    if(m_asyncRoadNavigation)
+    {
+        // 当前视口两侧各预读两张完整预览，移动方向的一侧优先。
+        int first=m_items.size(),last=-1;
+        for(int i=0;i<m_items.size();i++)
+            if(m_items[i]->sceneBoundingRect().intersects(visibleSceneRect)){first=qMin(first,i);last=qMax(last,i);}
+        if(last>=0)
+        {
+            for(int i=qMax(0,first-2);i<=qMin(m_items.size()-1,last+2);i++)candidates.insert(m_items[i]);
+        }
+    }
+    for (TunnelSectionItem* oldItem : m_scheduledItems)
+        if (!candidates.contains(oldItem)) { oldItem->releaseThumbnail(); oldItem->unloadAll(); }
+    m_scheduledItems = candidates;
+    if(m_asyncRoadNavigation)
+    {
+        for(TunnelSectionItem* item:m_items)
+            if(item->geometryPending() && !candidates.contains(item) && item!=m_pendingFocus)item->cancelGeometryRequest();
+        for(TunnelSectionItem* item:candidates)
+            if(item->sceneBoundingRect().intersects(visibleSceneRect))item->requestGeometry(0);
+        for(TunnelSectionItem* item:candidates)
+            if(!item->sceneBoundingRect().intersects(visibleSceneRect))item->requestGeometry(10);
+    }
+    int totalWeight = 0;
+    for (TunnelSectionItem* item : candidates)
+    {
+        const qreal margin = item->getTileSize();
+        if (item->sceneBoundingRect().intersects(visibleSceneRect.adjusted(-margin, -margin, margin, margin)))
+            totalWeight += qMax(4, item->visibleTileCount(visibleSceneRect));
+    }
+    const qint64 highMemoryBudget = 2LL * 1024 * 1024 * 1024;
+    for (TunnelSectionItem* item : candidates)
+    {
+        const qreal margin = item->getTileSize();
+        const QRectF highRect = visibleSceneRect.adjusted(-margin, -margin, margin, margin);
+        const bool nearby = item->sceneBoundingRect().intersects(highRect);
+        const int weight = nearby ? qMax(4, item->visibleTileCount(visibleSceneRect)) : 0;
+        const qint64 memoryBytes = totalWeight > 0 ? highMemoryBudget * weight / totalWeight : 0;
+        item->setLoadingContext(visibleSceneRect, movement, memoryBytes);
+        if (thumbnailRect.intersects(item->sceneBoundingRect()))
+        {
+            item->updateThumbnailRegion(m_asyncRoadNavigation?visibleSceneRect:thumbnailRect, m_currentScale,visibleSceneRect);
+            item->ensureThumbnailRequested();
+        }
+        else if(m_asyncRoadNavigation)
+        {
+            bool ahead=movement.x()>=0?item->sceneBoundingRect().center().x()>center.x():item->sceneBoundingRect().center().x()<center.x();
+            item->requestRoadPreview(ahead?10:20);
+        }
+        else item->releaseThumbnail();
+        if(m_asyncRoadNavigation && (m_navigationMoving || !item->hasPreview()))item->suspendHighResolutionRequests();
+        else if (m_isFastScrolling) item->unloadAll();
+        else item->updateVisibleTiles(highRect, displayScale(), m_dHighResolutionThreshold / 100.0);
+    }
+    updateCurtainCompareResources();
+    scheduleHudUpdate();
+    viewport()->update();
+}
+
+double TiledGraphicsView::databaseGetFitScale() const
+{
+	if (m_items.isEmpty()) return 1.0;
+
+	// 获取图片真实的物理边界
+	QRectF itemsRect = m_scene->itemsBoundingRect();
+	if (itemsRect.isEmpty()) return 1.0;
+
+	QSize viewSize = viewport()->size();
+
+	if (m_orientation == LayoutOrientation::Horizontal) {
+		// 地铁模式：适应高度
+		return (double)viewSize.height() / itemsRect.height();
+	}
+	else {
+		// 竖井模式：适应宽度
+		return (double)viewSize.width() / itemsRect.width();
+	}
+}
+
+bool TiledGraphicsView::databaseGlobalSceneToMap(QPointF pt, QString & imageName, int& localX, int& localY)
+{
+	// ??直接问 Scene 谁在这个点上，不用自己遍历 list
+	// items() 返回的是 Z 值从上到下的列表，第一个通常就是最上面的
+	QList<QGraphicsItem*> items = m_scene->items(pt);
+
+	TunnelSectionItem* hoverItem = nullptr;
+	for (auto item : items) {
+		// 使用 dynamic_cast 确认是不是我们要找的切片层
+		hoverItem = dynamic_cast<TunnelSectionItem*>(item);
+		if (hoverItem && hoverItem->originalRect().contains(hoverItem->originalLocal(hoverItem->mapFromScene(pt)))) break;
+        hoverItem=nullptr;
+	}
+
+	if (hoverItem)
+	{
+		// 3. 发送坐标信号给外部 HUD
+		QPointF localPos = hoverItem->originalLocal(hoverItem->mapFromScene(pt));
+
+		//imageName = QFileInfo(hoverItem->getImageName()).completeBaseName();
+		//	QString nameTemp =     QFileInfo (hoverItem->getImageName()).baseName();
+
+		//	int index = nameTemp.lastIndexOf(".");
+		//imageName = nameTemp.mid(0, index);
+		imageName = hoverItem->getImageName();
+		localX = localPos.x();
+		localY = localPos.y();
+
+		return true;
+	}
+
+	return false;
+}
+
+QPixmap TiledGraphicsView::databaseExportRegionDataToWord(const QRectF& sceneRect, ExportQuality quality /*= Export_HighRes*/, bool drawDefects /*= true*/)
+{
+	if (sceneRect.isEmpty() || m_items.isEmpty()) return QPixmap();
+
+	QSize targetSize(qCeil(sceneRect.width()), qCeil(sceneRect.height()));
+	/*if (targetSize.width() > 16384 || targetSize.height() > 16384) {
+
+	targetSize.scale(16384, 16384, Qt::KeepAspectRatio);
+	}*/
+
+	//QImage resultImage(targetSize, QImage::Format_ARGB32_Premultiplied);
+	QImage resultImage(targetSize, QImage::Format_RGB888);
+
+	// ?? 修复点 1：JPG不支持透明底，一律填成干净的白色 (或你需要的底图颜色)
+	resultImage.fill(Qt::white);
+
+	QPainter painter(&resultImage);
+	painter.setRenderHint(QPainter::Antialiasing, false);
+	painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
+
+	// ?? 修复点 2：上帝级坐标系映射！
+	// 告诉画家：“你现在的画板代表的是真实的物理 SceneRect”
+	painter.setWindow(sceneRect.toRect());
+	painter.setViewport(resultImage.rect());
+
+	for (TunnelSectionItem* item : m_items) {
+		QRectF itemRect = item->sceneBoundingRect();
+		if (!sceneRect.intersects(itemRect)) continue;
+
+		AbstractTileSource* source = item->getSource();
+        if(item->hasLaneAlignment() || (source && source->tileGeometry()->isVariable())){item->renderAlignedRegion(&painter,sceneRect,quality==Export_Thumbnail);continue;}
+
+		if (quality == Export_Thumbnail) {
+            const QRectF target = sceneRect.intersected(itemRect);
+            const QRectF local = item->mapRectFromScene(target);
+            source->drawThumbnailRegion(&painter, local, target);
+		}
+		else {
+			int tSize = item->getTileSize();
+			QRectF localIntersect = item->mapRectFromScene(sceneRect.intersected(itemRect));
+
+			int startCol = qMax(0, qFloor(localIntersect.left() / tSize));
+			int endCol = qFloor(localIntersect.right() / tSize);
+			int startRow = qMax(0, qFloor(localIntersect.top() / tSize));
+			int endRow = qFloor(localIntersect.bottom() / tSize);
+
+			QString connName = QUuid::createUuid().toString();
+			{
+				QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", connName);
+				db.setDatabaseName(source->getDbPath());
+				db.setConnectOptions("QSQLITE_OPEN_READONLY");
+
+				if (db.open()) {
+					QSqlQuery query(db);
+					// 准备好查询语句，下面直接绑坐标，速度极快
+					query.prepare("SELECT data FROM tiles WHERE col = ? AND row = ?");
+
+					for (int r = startRow; r <= endRow; ++r) {
+						for (int c = startCol; c <= endCol; ++c) {
+
+							query.bindValue(0, c);
+							query.bindValue(1, r);
+
+							// 如果查到了这条数据
+							if (query.exec() && query.next()) {
+								QByteArray imgData = query.value(0).toByteArray();
+								// 内存解码
+								QImage tile = QImage::fromData(imgData, "JPG");
+								if (tile.isNull()) continue;
+
+								QRectF tileSceneRect(
+									itemRect.x() + c * tSize,
+									itemRect.y() + r * tSize,
+									tile.width(),
+									tile.height()
+								);
+								painter.drawImage(tileSceneRect, tile);
+							}
+						}
+					}
+				}
+				else {
+
+				}
+			}
+			QSqlDatabase::removeDatabase(connName);
+		}
+	}
+
+	// =========================================================
+	// 绘制矢量病害层
+	// =========================================================
+	if (drawDefects) {
+		painter.setRenderHint(QPainter::Antialiasing);
+		painter.setRenderHint(QPainter::SmoothPixmapTransform);
+		// 1. 隐藏隧道底图
+		for (TunnelSectionItem* item : m_items) {
+			item->hide();
+		}
+
+		// ?? 2. 核心修复：临时抽走 Scene 的“黑背景”，防止它覆盖我们拼好的图片！
+		QBrush oldBgBrush = m_scene->backgroundBrush();
+		m_scene->setBackgroundBrush(Qt::NoBrush);
+
+		// 3. 充当翻译官：统一两边的坐标系
+		painter.setWindow(0, 0, targetSize.width(), targetSize.height());
+		painter.setViewport(resultImage.rect());
+
+		// 4. 画病害！此时因为背景是 NoBrush，病害会直接以透明底盖在我们的图片上
+		m_scene->render(&painter, resultImage.rect(), sceneRect);
+
+		// ?? 5. 打扫战场：把背景色和底图全还给界面，做到神不知鬼不觉
+		m_scene->setBackgroundBrush(oldBgBrush);
+		for (TunnelSectionItem* item : m_items) {
+			item->show();
+		}
+	}
+
+	painter.end();
+
+	if (resultImage.width()>1500)
+	{
+		resultImage = resultImage.scaledToWidth(1500, Qt::SmoothTransformation);
+	}
+	return QPixmap::fromImage(resultImage);
+}
+
+cv::Mat TiledGraphicsView::databaseExportRegionGrayMat(const QRectF& sceneRect, ExportQuality quality, bool drawDefects)
+{
+	if (sceneRect.isEmpty() || m_items.isEmpty()) return cv::Mat();
+
+	QSize targetSize(qCeil(sceneRect.width()), qCeil(sceneRect.height()));
+	//if (targetSize.width() > 16384 || targetSize.height() > 16384) {
+	//	qWarning() << QString::fromLocal8Bit("?? 截取区域过大，已自动等比缩小！");
+	//	targetSize.scale(16384, 16384, Qt::KeepAspectRatio);
+	//}
+
+	// =========================================================
+	// ?? 灰度极速优化 1：直接分配 8位单通道 (Grayscale) 内存
+	// =========================================================
+	// CV_8UC1 代表 8-bit Unsigned 1-Channel。背景填充 255 (纯白)
+	cv::Mat finalMat(targetSize.height(), targetSize.width(), CV_8UC1, cv::Scalar(255));
+
+	// ?? 灰度极速优化 2：使用 QImage::Format_Grayscale8 壳子套住单通道内存
+	// 任何画到这个 QImage 上的彩色图片/彩色画笔，都会被 Qt 自动换算成灰度值写入 finalMat
+	QImage resultImage(finalMat.data, finalMat.cols, finalMat.rows, static_cast<int>(finalMat.step), QImage::Format_Grayscale8);
+
+	QPainter painter(&resultImage);
+	painter.setRenderHint(QPainter::Antialiasing, false);
+	painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
+
+	painter.setWindow(sceneRect.toRect());
+	painter.setViewport(resultImage.rect());
+
+	for (TunnelSectionItem* item : m_items) {
+		QRectF itemRect = item->sceneBoundingRect();
+		if (!sceneRect.intersects(itemRect)) continue;
+
+		AbstractTileSource* source = item->getSource();
+        if(item->hasLaneAlignment() || (source && source->tileGeometry()->isVariable())){item->renderAlignedRegion(&painter,sceneRect,quality==Export_Thumbnail);continue;}
+
+		if (quality == Export_Thumbnail) {
+            const QRectF target = sceneRect.intersected(itemRect);
+            const QRectF local = item->mapRectFromScene(target);
+            source->drawThumbnailRegion(&painter, local, target);
+		}
+		else {
+			int tSize = item->getTileSize();
+			QRectF localIntersect = item->mapRectFromScene(sceneRect.intersected(itemRect));
+
+			int startCol = qMax(0, qFloor(localIntersect.left() / tSize));
+			int endCol = qFloor(localIntersect.right() / tSize);
+			int startRow = qMax(0, qFloor(localIntersect.top() / tSize));
+			int endRow = qFloor(localIntersect.bottom() / tSize);
+
+			QString connName = QUuid::createUuid().toString();
+			{
+				QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", connName);
+				db.setDatabaseName(source->getDbPath());
+				db.setConnectOptions("QSQLITE_OPEN_READONLY");
+
+				if (db.open()) {
+					QSqlQuery query(db);
+
+					// 使用范围条件，一次性把所需瓦片全捞出来
+					query.prepare("SELECT col, row, data FROM tiles WHERE col >= ? AND col <= ? AND row >= ? AND row <= ?");
+					query.bindValue(0, startCol);
+					query.bindValue(1, endCol);
+					query.bindValue(2, startRow);
+					query.bindValue(3, endRow);
+
+					if (query.exec()) {
+						while (query.next()) {
+							int c = query.value(0).toInt();
+							int r = query.value(1).toInt();
+							QByteArray imgData = query.value(2).toByteArray();
+
+							// 内存解码 (这里虽然解出来可能是彩色 QImage)
+							QImage tile = QImage::fromData(imgData, "JPG");
+							if (tile.isNull()) continue;
+
+							QRectF tileSceneRect(
+								itemRect.x() + c * tSize,
+								itemRect.y() + r * tSize,
+								tile.width(),
+								tile.height()
+							);
+
+							// ?? 画入灰度壳子时，Qt 会自动将其转换为灰度并直接写入 finalMat 内存
+							painter.drawImage(tileSceneRect, tile);
+						}
+					}
+					else {
+						//qWarning() << "范围查询失败：" << query.lastError().text();
+					}
+				}
+				else {
+
+				}
+			}
+			QSqlDatabase::removeDatabase(connName);
+		}
+	}
+
+	// 绘制矢量病害层
+	if (drawDefects) {
+		painter.setRenderHint(QPainter::Antialiasing, true);
+		painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+
+		for (TunnelSectionItem* item : m_items) {
+			item->hide();
+		}
+
+		QBrush oldBgBrush = m_scene->backgroundBrush();
+		m_scene->setBackgroundBrush(Qt::NoBrush);
+
+		painter.setWindow(0, 0, targetSize.width(), targetSize.height());
+		painter.setViewport(resultImage.rect());
+
+		// ?? 这里哪怕你界面上画的是大红大黄的线段，最终砸进 finalMat 也会自动变成灰阶线段
+		m_scene->render(&painter, resultImage.rect(), sceneRect);
+
+		m_scene->setBackgroundBrush(oldBgBrush);
+		for (TunnelSectionItem* item : m_items) {
+			item->show();
+		}
+	}
+
+	painter.end();
+
+	// ?? 灰度极速优化 3：因为已经是 CV_8UC1 单通道数据了，直接返回！不用再调用 cvtColor 浪费 CPU 时间！
+	return finalMat;
+}
+
+cv::Mat TiledGraphicsView::databaseExportRegionMat(const QRectF& sceneRect,
+	ExportQuality quality,
+	bool drawDefects,
+	bool returnBgr)
+{
+	if (sceneRect.isEmpty() || m_items.isEmpty()) {
+		return cv::Mat();
+	}
+
+	QSize targetSize(qCeil(sceneRect.width()), qCeil(sceneRect.height()));
+	if (targetSize.width() <= 0 || targetSize.height() <= 0) {
+		return cv::Mat();
+	}
+
+	//if (targetSize.width() > 16384 || targetSize.height() > 16384) {
+	//	qWarning() << QString::fromLocal8Bit("?? 截取区域过大，已自动等比缩小！");
+	//	targetSize.scale(16384, 16384, Qt::KeepAspectRatio);
+	//}
+
+	// =========================================================
+	// 核心：最终大图直接使用 cv::Mat 的内存
+	// Qt 的 Format_RGB888 是 RGB 顺序
+	// =========================================================
+	cv::Mat matRgb(targetSize.height(),
+		targetSize.width(),
+		CV_8UC3,
+		cv::Scalar(255, 255, 255));
+
+	QImage resultImage(matRgb.data,
+		matRgb.cols,
+		matRgb.rows,
+		static_cast<int>(matRgb.step),
+		QImage::Format_RGB888);
+
+	QPainter painter(&resultImage);
+	painter.setRenderHint(QPainter::Antialiasing, false);
+	painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
+
+	painter.setWindow(sceneRect.toRect());
+	painter.setViewport(resultImage.rect());
+
+	for (TunnelSectionItem* item : m_items) {
+		QRectF itemRect = item->sceneBoundingRect();
+		if (!sceneRect.intersects(itemRect)) {
+			continue;
+		}
+
+		AbstractTileSource* source = item->getSource();
+        if(item->hasLaneAlignment() || (source && source->tileGeometry()->isVariable())){item->renderAlignedRegion(&painter,sceneRect,quality==Export_Thumbnail);continue;}
+		if (!source) {
+			continue;
+		}
+
+		if (quality == Export_Thumbnail) {
+            const QRectF target = sceneRect.intersected(itemRect);
+            const QRectF local = item->mapRectFromScene(target);
+            source->drawThumbnailRegion(&painter, local, target);
+            continue;
+		}
+
+		int tSize = item->getTileSize();
+		QRectF localIntersect = item->mapRectFromScene(sceneRect.intersected(itemRect));
+
+		int startCol = qMax(0, qFloor(localIntersect.left() / tSize));
+		int endCol = qFloor(localIntersect.right() / tSize);
+		int startRow = qMax(0, qFloor(localIntersect.top() / tSize));
+		int endRow = qFloor(localIntersect.bottom() / tSize);
+
+		QString connName = QUuid::createUuid().toString();
+
+		{
+			QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", connName);
+			db.setDatabaseName(source->getDbPath());
+			db.setConnectOptions("QSQLITE_OPEN_READONLY");
+
+			if (db.open()) {
+				QSqlQuery query(db);
+
+				// 一次查出当前区域所有瓦片，比你原来双重循环里一张一张查快很多
+				query.prepare(
+					"SELECT col, row, data FROM tiles "
+					"WHERE col >= ? AND col <= ? "
+					"AND row >= ? AND row <= ?"
+				);
+
+				query.bindValue(0, startCol);
+				query.bindValue(1, endCol);
+				query.bindValue(2, startRow);
+				query.bindValue(3, endRow);
+
+				if (query.exec()) {
+					while (query.next()) {
+						int c = query.value(0).toInt();
+						int r = query.value(1).toInt();
+						QByteArray imgData = query.value(2).toByteArray();
+
+						QImage tile = QImage::fromData(imgData, "JPG");
+						if (tile.isNull()) {
+							continue;
+						}
+
+						if (tile.format() != QImage::Format_RGB888) {
+							tile = tile.convertToFormat(QImage::Format_RGB888);
+						}
+
+						QRectF tileSceneRect(
+							itemRect.x() + c * tSize,
+							itemRect.y() + r * tSize,
+							tile.width(),
+							tile.height()
+						);
+
+						painter.drawImage(tileSceneRect, tile);
+					}
+				}
+				else {
+
+				}
+			}
+			else {
+
+			}
+		}
+
+		QSqlDatabase::removeDatabase(connName);
+	}
+
+	// =========================================================
+	// 绘制矢量病害层
+	// 这里仍然是画到 resultImage，但 resultImage 背后就是 matRgb.data
+	// =========================================================
+	if (drawDefects) {
+		painter.setRenderHint(QPainter::Antialiasing, true);
+		painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+
+		for (TunnelSectionItem* item : m_items) {
+			item->hide();
+		}
+
+		QBrush oldBgBrush = m_scene->backgroundBrush();
+		m_scene->setBackgroundBrush(Qt::NoBrush);
+
+		painter.setWindow(0, 0, targetSize.width(), targetSize.height());
+		painter.setViewport(resultImage.rect());
+
+		m_scene->render(&painter, resultImage.rect(), sceneRect);
+
+		m_scene->setBackgroundBrush(oldBgBrush);
+
+		for (TunnelSectionItem* item : m_items) {
+			item->show();
+		}
+	}
+
+	painter.end();
+
+	// 如果后续还要 Qt 显示、或者你只是转灰度识别，可以直接 return matRgb，最快
+	if (!returnBgr) {
+		return matRgb;
+	}
+
+	// OpenCV 的 imwrite / 大多数算法默认按 BGR 解释彩色图
+	// 需要保存正常颜色时，再转 BGR
+	cv::Mat matBgr;
+	cv::cvtColor(matRgb, matBgr, cv::COLOR_RGB2BGR);
+	return matBgr;
+}
+
+cv::Mat TiledGraphicsView::databaseGetMatByImageName(QString qstrImageName)
+{
+	QString qstrFloderPath;
+	QString qstrFindName = qstrImageName.remove(".jpg");
+	for (TunnelSectionItem* item : m_items)
+	{
+		if (item->getSource()->oriImageName() == qstrFindName)
+		{
+			qstrFloderPath = item->getSource()->getDbPath();
+			break;
+		}
+	}
+
+
+	// 获取所有X_X.jpg文件
+	QDir dir(qstrFloderPath);
+	if (!dir.exists())
+	{
+		return cv::Mat();
+	}
+
+	QFileInfoList fileList = dir.entryInfoList(QStringList() << "*.jpg", QDir::Files | QDir::NoSymLinks, QDir::NoSort);
+
+	// 每列一个数组
+	vector<vector<pair<QString, QString>>> vecVecColsImages;
+	// 21680宽度是固定的
+	vecVecColsImages.resize(22);
+	for (const QFileInfo& fileInfo : fileList)
+	{
+		QString qstrFileName = fileInfo.fileName();
+		qstrFileName = qstrFileName.remove(".jpg");
+		QString absoluPath = fileInfo.absoluteFilePath();
+
+		if (qstrFileName.contains("_"))
+		{
+			QStringList qstrList = qstrFileName.split("_");
+			if (qstrList.size() == 0)
+			{
+				continue;
+			}
+			bool isOk = false;
+			int nIndex = qstrList[0].toInt(&isOk);
+			if (isOk && nIndex < vecVecColsImages.size())
+			{
+				vecVecColsImages[nIndex].push_back({ qstrFileName, absoluPath });
+			}
+		}
+	}
+
+	// 排序
+	for (size_t i = 0; i < vecVecColsImages.size(); i++)
+	{
+		sort(vecVecColsImages[i].begin(), vecVecColsImages[i].end(), [](pair<QString, QString>& a, pair<QString, QString>&b)
+		{
+			return  a.first.split("_")[1].toInt() < b.first.split("_")[1].toInt();
+		});
+	}
+
+
+	vector<cv::Mat> vecVconcatMat;
+	// 先按列读取
+	for (size_t i = 0; i < vecVecColsImages.size(); i++)
+	{
+		vector<cv::Mat> vecMats;
+		for (size_t j = 0; j < vecVecColsImages[i].size(); j++)
+		{
+			// TODO 编译兼容修正：显式取得窄字符串，保持原路径读取逻辑不变。
+			string strPath = vecVecColsImages[i][j].second.toLocal8Bit().constData();
+			cv::Mat srcImg = cv::imread(strPath, cv::IMREAD_UNCHANGED);
+			vecVconcatMat.push_back(srcImg);
+		}
+		cv::Mat vconcatMat;
+		cv::vconcat(vecMats, vconcatMat);
+		vecVconcatMat.push_back(vconcatMat);
+	}
+
+	// 检查高度是否都一致
+	bool isSame = true;
+	for (int i = 1; i < vecVconcatMat.size(); i++)
+	{
+		if (vecVconcatMat[i].rows != vecVconcatMat[0].rows || vecVconcatMat[i].cols != vecVconcatMat[0].cols)
+		{
+			isSame = false;
+		}
+	}
+	if (!isSame)
+	{
+		return cv::Mat();
+	}
+
+	cv::Mat result;
+	cv::hconcat(vecVconcatMat, result);
+	return result;
+
 }

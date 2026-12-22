@@ -154,28 +154,83 @@ void DefectShapeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem* o
     const double dLod = option->levelOfDetailFromTransform(painter->worldTransform());
     if (dLod < resolvedLabelMinLod(widget != nullptr)) return;
 
+    bool bDiseaseLabel = widget && m_elementType == Type_Disease;
+    QVariant measureProperty = property("roadDiseaseLabelMeasures");
+    bool bRoadLabel = bDiseaseLabel && measureProperty.isValid();
+    // 其他图元和离屏导出沿用原来的逻辑比例门槛。
+    // 显式注释开关和逻辑缩放门槛已在上方统一处理。
+
     painter->save();
+    QFont font = painter->font();
+    QPaintDevice* pTextDevice = nullptr;
+    if (bDiseaseLabel)
+    {
+        // 窗口换屏或 DPI 改变时，不能继续使用首次绘制的字体和度量。
+        font.setPointSize(12);
+        font.setBold(true);
+        pTextDevice = painter->device();
+    }
+    else
+    {
+        // 其他标注和无窗口的导出沿用旧字体行为。
+        static QFont legacyFont = painter->font();
+        legacyFont.setPointSize(12);
+        legacyFont.setBold(true);
+        font = legacyFont;
+    }
 
-	int fontSize = 12;
-	//TODO 新增优化 20260227 全局保存字体防止重复创建，提升性能 
-	static  QFont f = painter->font();
-	static bool isFontInit = false;
-	if (!isFontInit) {
-		f.setPointSize(12);
-		f.setBold(true);
-		isFontInit = true;
-	}
+    QFontMetrics fm(font, pTextDevice);
+    QString qstrLabel = m_name;
+    qreal dTextScale = 1.0;
+    if (bRoadLabel)
+    {
+        // 宽度不足时保留编号和量测；把剩余空间分给名称及提示。
+        int nTextSpace = qMax(1, widget->width() - 20);
+        if (fm.width(m_name) > nTextSpace)
+        {
+            QString qstrId = QString::number(m_uuid);
+            QString qstrMeasures = measureProperty.toString();
+            int nNameEnd = m_name.size();
+            QString qstrNote;
+            if (!qstrMeasures.isEmpty())
+            {
+                int nMeasureStart = m_name.lastIndexOf(qstrMeasures);
+                if (nMeasureStart >= qstrId.size() + 1)
+                {
+                    nNameEnd = nMeasureStart;
+                    qstrNote = m_name.mid(nMeasureStart + qstrMeasures.size());
+                }
+            }
+            QString qstrRequired = qstrId + qstrMeasures;
+            int nSpare = qMax(0, nTextSpace - fm.width(qstrRequired));
+            QString qstrName = fm.elidedText(m_name.mid(qstrId.size() + 1, nNameEnd - qstrId.size() - 1),
+                Qt::ElideRight, qMax(0, nSpare - fm.width(QLatin1Char(' '))));
+            if (qstrName.isEmpty())
+            {
+                qstrLabel = qstrRequired;
+            }
+            else
+            {
+                qstrLabel = qstrId + QLatin1Char(' ') + qstrName + qstrMeasures;
+            }
+            qstrLabel += fm.elidedText(qstrNote, Qt::ElideRight, qMax(0, nTextSpace - fm.width(qstrLabel)));
 
-	QFontMetrics fm(f);
-	int tw = fm.width(m_name) + 10;
-	int th = fm.height() + 4;
+            // 极窄视口连必要字段也放不下时，按剩余宽度压缩整行而不截号。
+            if (fm.width(qstrLabel) > nTextSpace)
+            {
+                dTextScale = qreal(nTextSpace) / fm.width(qstrLabel);
+            }
+        }
+    }
+    int tw = qCeil(fm.width(qstrLabel) * dTextScale) + 10;
+    int th = fm.height() + 4;
 
     QPointF scenePos;
     if (path().elementCount() > 0) {
 
-		// boundingRect() 对复杂 path 也有计算成本，一次 paint 只计算一次。
-		const QRectF pathBounds = path().boundingRect();
-		scenePos = pathBounds.center();
+		// 取中心
+		scenePos.rx() = (path().boundingRect().topLeft().x() + path().boundingRect().bottomRight().x()) / 2;
+		scenePos.ry() = (path().boundingRect().topLeft().y() + path().boundingRect().bottomRight().y()) / 2;
 
 		if (m_elementType == Type_Ring && ringEndPt.x() != 0)
 		{
@@ -207,13 +262,22 @@ void DefectShapeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem* o
 
     qreal targetX = pixelPos.x();
     qreal targetY = pixelPos.y() - 20;
+    const QVariant tunnelBoundaryLabelRow = property("tunnelBoundaryLabelRow");
+    const int labelRowSpacing = th + 4;
+    // 为隧道入口和出口预留两行，贴近视口底边时一起上移。
+    const int labelBlockHeight = th + (tunnelBoundaryLabelRow.isValid() ? labelRowSpacing : 0);
 
     if (widget) {
         QRect viewportRect = widget->rect();
         if (targetX + tw > viewportRect.right())  targetX = viewportRect.right() - tw - 5;
         if (targetX < viewportRect.left())        targetX = viewportRect.left() + 5;
         if (targetY < viewportRect.top())         targetY = pixelPos.y() + 20;
-        if (targetY + th > viewportRect.bottom()) targetY = viewportRect.bottom() - th - 5;
+        if (targetY + labelBlockHeight > viewportRect.bottom())
+            targetY = viewportRect.bottom() - labelBlockHeight - 5;
+    }
+    if (tunnelBoundaryLabelRow.isValid())
+    {
+        targetY += tunnelBoundaryLabelRow.toInt() * labelRowSpacing;
     }
 
     QRectF bgRect(targetX, targetY, tw, th); 
@@ -222,15 +286,22 @@ void DefectShapeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem* o
     painter->setPen(QPen(defectColor, 1));              // 用病害颜色做 1 像素精细描边
     //painter->setBrush(QColor(15, 15, 15, 210));         // 加深黑底的浓度 (210)，让白色文字对比度极高
     //painter->drawRoundedRect(bgRect, 4, 4);
-    painter->setFont(f);
-    painter->drawText(bgRect, Qt::AlignCenter, m_name);
+    painter->setFont(font);
+    if (bDiseaseLabel)
+    {
+        // 按基线绘制，不让矩形绘制的二次裁切吞掉最后一位数。
+        painter->translate(targetX + 5, targetY + 2 + fm.ascent());
+        painter->scale(dTextScale, 1.0);
+        painter->drawText(QPointF(0, 0), qstrLabel);
+    }
+    else
+    {
+        painter->drawText(bgRect, Qt::AlignCenter, m_name);
+    }
 
     painter->restore();
 }
- 
-// =========================================================
-// 通用行为属性：显式属性优先，未配置时保持历史 ElementType 行为。
-// =========================================================
+
 bool DefectShapeItem::isSelectableByPolicy() const
 {
     const QVariant value = m_attributes.value(AnnotationAttributeKey::Selectable);

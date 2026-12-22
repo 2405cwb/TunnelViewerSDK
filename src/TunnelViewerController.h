@@ -1,4 +1,5 @@
-﻿#ifndef TUNNELVIEWERCONTROLLER_H
+﻿#include <QProgressDialog>
+#ifndef TUNNELVIEWERCONTROLLER_H
 #define TUNNELVIEWERCONTROLLER_H
 
 #include <QObject>
@@ -26,6 +27,9 @@ public:
     // 2. 核心接口：一键加载整个项目
 	// path: 包含所有切片文件夹的根目录，例如 "C:/Projects/Tunnel_01"
 	bool loadRoute(const QString& rootPath);
+    // 目录和进度对话框均由调用方持有，不接管生命周期。
+    bool loadRoute(const QString& rootPath, QProgressDialog* projectProgress,
+        const QList<DbImageInfo>* catalog = nullptr, bool preloadGeometry = false);
 	// 旧项目已经把图片顺序排好了，就走这个入口直接加载，不再让 SDK 重新猜目录结构。
 	bool loadImages(const QStringList& imagePaths);
 	bool loadImages(const QStringList& imagePaths, const SequenceLoadOptions& options);

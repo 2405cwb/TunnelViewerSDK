@@ -14,21 +14,30 @@ CONFIG += c++11 console
  
  
 # 定义头文件搜索路径，方便内部引用
+isEmpty(HN_CV_ROOT) {
+    HN_CV_ROOT = $$PWD/../3rd/opencv3.2.0
+    exists($$PWD/../ProductMode.props): HN_CV_ROOT = $$PWD/../3rd/opencv4.6
+}
+isEmpty(HN_CV_VERSION) {
+    HN_CV_VERSION = 320
+    exists($$HN_CV_ROOT/lib/opencv_world460.lib): HN_CV_VERSION = 460
+}
+HEADERS += src/hnRoadViewportWidget.h
 INCLUDEPATH += $$PWD/include \
                $$PWD/include/items \
                $$PWD/include/tools \
                $$PWD/src \
-               $$PWD/../3rd/opencv3.2.0/include \
+               $$HN_CV_ROOT/include \
                $$PWD/third_party/ImagePackSDK/include
 
 win32-msvc*:CONFIG(debug, debug|release) {
-    LIBS += -L$$PWD/../3rd/opencv3.2.0/lib -lopencv_world320d
-    QMAKE_POST_LINK += $$quote(cmd /c copy /Y $$shell_path($$PWD/third_party/ImagePackSDK/bin/x64/Debug/ImagePack.dll) $$shell_path($$OUT_PWD/ImagePack.dll))
+    LIBS += -L$$HN_CV_ROOT/lib -lopencv_world$${HN_CV_VERSION}d
+    exists($$PWD/third_party/ImagePackSDK/bin/x64/Debug/ImagePack.dll): QMAKE_POST_LINK += $$quote(cmd /c copy /Y $$shell_path($$PWD/third_party/ImagePackSDK/bin/x64/Debug/ImagePack.dll) $$shell_path($$OUT_PWD/ImagePack.dll))
 }
 
 win32-msvc*:CONFIG(release, debug|release) {
-    LIBS += -L$$PWD/../3rd/opencv3.2.0/lib -lopencv_world320
-    QMAKE_POST_LINK += $$quote(cmd /c copy /Y $$shell_path($$PWD/third_party/ImagePackSDK/bin/x64/Release/ImagePack.dll) $$shell_path($$OUT_PWD/ImagePack.dll))
+    LIBS += -L$$HN_CV_ROOT/lib -lopencv_world$${HN_CV_VERSION}
+    exists($$PWD/third_party/ImagePackSDK/bin/x64/Release/ImagePack.dll): QMAKE_POST_LINK += $$quote(cmd /c copy /Y $$shell_path($$PWD/third_party/ImagePackSDK/bin/x64/Release/ImagePack.dll) $$shell_path($$OUT_PWD/ImagePack.dll))
 }
 
 # 公开给同事的接口头文件
@@ -54,7 +63,11 @@ HEADERS += \
     src/TunnelViewerController.h \
     src/TunnelSectionItem.h \
 	include/items/DefectShapeItem.h \
-	src/AsyncImageLoader.h
+	src/AsyncImageLoader.h \
+    include/ThumbnailTileDatabase.h \
+    src/ThumbnailTilePreview.h \
+    src/ImageAcquisitionOverlay.h \
+    src/ThumbnailPreviewCache.h
 
 # 内部实现文件
 SOURCES += \
@@ -62,6 +75,10 @@ SOURCES += \
     src/TunnelViewerController.cpp \
     src/TunnelSectionItem.cpp \
     src/AsyncImageLoader.cpp \
+    src/ThumbnailTileDatabase.cpp \
+    src/ThumbnailTilePreview.cpp \
+    src/ImageAcquisitionOverlay.cpp \
+    src/ThumbnailPreviewCache.cpp \
     src/ImagePackReader.cpp \
     src/GridSelectionTool.cpp \
 	src/VirtualImageSequence.cpp \
@@ -72,3 +89,17 @@ win32-msvc* {
     # 强制 UTF-8，解决乱码
     QMAKE_CXXFLAGS += /utf-8
 }
+
+HEADERS += include/LaneAlignment.h
+
+HEADERS += include/TileDatabaseGeometry.h
+
+SOURCES += src/hnImageBrightnessAdjustment.cpp
+HEADERS += src/hnImageBrightnessAdjustment.h
+SOURCES += src/hnRoadBrowseCache.cpp
+SOURCES += src/RoadLoadTrace.cpp
+SOURCES += src/TileGeometryLoader.cpp
+HEADERS += src/TileGeometryLoader.h
+HEADERS += include/hnRoadBrowseCache.h
+HEADERS += include/RoadCameraBrightness.h
+HEADERS += include/RoadLoadTrace.h

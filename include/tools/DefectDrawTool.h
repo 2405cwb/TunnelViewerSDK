@@ -1,20 +1,74 @@
 ﻿#pragma once
 #include "AbstractTool.h"
 #include <QGraphicsPathItem>
+#include <QGraphicsEllipseItem>
+#include <QTimer>
 #include "TunnelGlobal.h"
 #include <QPen>
-#include <QRectF>
-#include <QtMath>
 class TiledGraphicsView;
 
 class DefectDrawTool : public AbstractTool {
 public:
+    bool hasPendingPoints() const { return !m_points.isEmpty(); }
     // 构造时传入要画什么形状
-    DefectDrawTool(DrawShape shapeType) : m_shapeType(shapeType), m_previewItem(nullptr) {}
+    DefectDrawTool(DrawShape shapeType) : m_shapeType(shapeType), m_previewItem(nullptr)
+    {
+        m_freehandPreviewTimer.setSingleShot(true);
+        m_freehandPreviewTimer.setInterval(16);
+        QObject::connect(&m_freehandPreviewTimer, &QTimer::timeout, &m_freehandPreviewTimer,
+            [this]() { updateFreehandPreview(); });
+    }
 
-	void ChangeShapeType(DrawShape shapeType)
+    bool isFreehandDrawing() const { return m_freehandLine && hasPendingPoints(); }
+
+    QPointF freehandEnd() const { return m_points.last(); }
+
+    void pauseFreehandSampling()
+    {
+        m_resumeAtFreehandEnd = true;
+        m_skipFreehandReleasePoint = true;
+        if (!m_freehandEndMarker)
+        {
+            m_freehandEndMarker = new QGraphicsEllipseItem(-5.0, -5.0, 10.0, 10.0);
+            m_freehandEndMarker->setFlag(QGraphicsItem::ItemIgnoresTransformations);
+            m_freehandEndMarker->setAcceptedMouseButtons(Qt::NoButton);
+            m_freehandEndMarker->setPen(QPen(Qt::red, 2.0));
+            m_freehandEndMarker->setBrush(Qt::white);
+            m_freehandEndMarker->setZValue(1000.0);
+            m_view->scene()->addItem(m_freehandEndMarker);
+        }
+        m_freehandEndMarker->setPos(freehandEnd());
+        m_freehandEndMarker->show();
+    }
+
+    void updateFreehandViewport()
+    {
+        if (!isFreehandDrawing()) return;
+        const QTransform viewportTransform = m_view->viewportTransform();
+        if (viewportTransform != m_freehandViewport)
+        {
+            m_freehandViewport = viewportTransform;
+            pauseFreehandSampling();
+        }
+    }
+
+    void finishFreehandZoom(const QPointF& previousViewportEnd)
+    {
+        m_freehandViewport = m_view->viewportTransform();
+        m_skipFreehandReleasePoint = true;
+
+        // 滚动条到边界时锚点可能移动，此时仍需回到标出的末端才能续画。
+        const QPointF drift = m_freehandViewport.map(freehandEnd()) - previousViewportEnd;
+        if (QPointF::dotProduct(drift, drift) > 4.0)
+        {
+            pauseFreehandSampling();
+        }
+    }
+
+	void ChangeShapeType(DrawShape shapeType, bool freehandLine = false)
 	{
 		m_shapeType = shapeType;
+        m_freehandLine = freehandLine && shapeType == Shape_Line;
 
 		m_points.clear();
 		if (m_previewItem)
@@ -24,6 +78,21 @@ public:
 	}
 
     void handleMousePress(QPointF scenePos, Qt::MouseButton button) override {
+        if (m_freehandLine)
+        {
+            if (button == Qt::RightButton)
+            {
+                cancelDrawing();
+            }
+            else if (button == Qt::LeftButton && m_view->sceneRect().contains(scenePos))
+            {
+                deactivate();
+                m_points.append(scenePos);
+                m_freehandPreviewPath.moveTo(scenePos);
+                m_freehandViewport = m_view->viewportTransform();
+            }
+            return;
+        }
         if (button == Qt::LeftButton) {
             // 🟢 如果是画【点】，点一下就直接结束了
             if (m_shapeType == Shape_Point) {
@@ -86,12 +155,71 @@ public:
     }
 
     void handleMouseMove(QPointF scenePos) override {
-        if (!m_points.isEmpty()) {
-            updatePreview(scenePos); // 实时更新橡皮筋
+        if (!hasPendingPoints()) return;
+        if (m_freehandLine)
+        {
+            updateFreehandViewport();
+            if (m_resumeAtFreehandEnd)
+            {
+                // 回到末端附近后重新采点，避免把平移或缩放造成的坐标变化画成线。
+                const QPointF offset = m_freehandViewport.map(scenePos) - m_freehandViewport.map(m_points.last());
+                if (QPointF::dotProduct(offset, offset) <= 64.0)
+                {
+                    m_resumeAtFreehandEnd = false;
+                    m_freehandEndMarker->hide();
+                }
+                return;
+            }
+            if (!m_view->sceneRect().contains(scenePos))
+            {
+                cancelDrawing();
+                return;
+            }
+            if (appendFreehandPoint(scenePos, 2.0))
+            {
+                m_skipFreehandReleasePoint = false;
+                if (!m_freehandPreviewTimer.isActive()) m_freehandPreviewTimer.start();
+            }
+            return;
         }
+        updatePreview(scenePos);
+    }
+
+    void handleMouseRelease(QPointF scenePos, Qt::MouseButton button) override
+    {
+        if (button != Qt::LeftButton || !isFreehandDrawing()) return;
+        updateFreehandViewport();
+        if (!m_resumeAtFreehandEnd && !m_skipFreehandReleasePoint)
+        {
+            if (!m_view->sceneRect().contains(scenePos))
+            {
+                cancelDrawing();
+                return;
+            }
+            appendFreehandPoint(scenePos, 0.0);
+        }
+        // 缩放或平移后直接松手时，仅提交已画好的部分。
+        if (!m_freehandHasLength)
+        {
+            cancelDrawing();
+            return;
+        }
+        finishDrawing();
     }
 
     void deactivate() override {
+        for (QGraphicsPathItem* segment : m_freehandPreviewSegments)
+        {
+            delete segment;
+        }
+        m_freehandPreviewSegments.clear();
+        m_freehandPreviewPath = QPainterPath();
+        m_freehandPreviewTimer.stop();
+        delete m_freehandEndMarker;
+        m_freehandEndMarker = nullptr;
+        m_skipFreehandReleasePoint = false;
+        m_freehandHasLength = false;
+        m_resumeAtFreehandEnd = false;
         if (m_previewItem && m_view) {
             m_view->scene()->removeItem(m_previewItem);
             delete m_previewItem;
@@ -102,6 +230,11 @@ public:
 
 	void undoLastPoint()
 	{
+        if (m_freehandLine)
+        {
+            cancelDrawing();
+            return;
+        }
 		// 1. 如果还没点下任何点，直接无视
 		if (m_points.isEmpty()) {
 			return;
@@ -142,6 +275,11 @@ public:
 	}
 
 	void cancelDrawing() override {
+        if (m_freehandLine)
+        {
+            deactivate();
+            return;
+        }
 		// 如果本来就没开始点，直接返回
 		if (m_points.isEmpty()) {
 			return;
@@ -157,6 +295,49 @@ public:
 	}
 
 private:
+    bool appendFreehandPoint(const QPointF& scenePos, double minimumViewDistance)
+    {
+        const double scale = qAbs(m_freehandViewport.m11());
+        const QPointF delta = (scenePos - m_points.last()) * scale;
+        const double distanceSquared = QPointF::dotProduct(delta, delta);
+        if (distanceSquared <= 0.0 || distanceSquared < minimumViewDistance * minimumViewDistance)
+        {
+            return false;
+        }
+
+        m_points.append(scenePos);
+        if (!m_freehandHasLength)
+        {
+            const QPointF fromStart = (scenePos - m_points.first()) * scale;
+            m_freehandHasLength = QPointF::dotProduct(fromStart, fromStart) >= 16.0;
+        }
+
+        // 封存已完成的预览段，长线拖动时只更新当前段。
+        if (m_freehandPreviewPath.elementCount() >= 128)
+        {
+            updateFreehandPreview();
+            m_freehandPreviewSegments.append(m_previewItem);
+            m_previewItem = nullptr;
+            m_freehandPreviewPath = QPainterPath();
+            m_freehandPreviewPath.moveTo(m_points.at(m_points.size() - 2));
+        }
+        m_freehandPreviewPath.lineTo(scenePos);
+        return true;
+    }
+
+    void updateFreehandPreview()
+    {
+        if (!m_previewItem)
+        {
+            m_previewItem = new QGraphicsPathItem();
+            QPen pen(Qt::red, 1);
+            pen.setCosmetic(true);
+            m_previewItem->setPen(pen);
+            m_view->scene()->addItem(m_previewItem);
+        }
+        m_previewItem->setPath(m_freehandPreviewPath);
+    }
+
     void updatePreview(const QPointF& currentMousePos) {
         if (m_points.isEmpty() || !m_view) return;
 
@@ -295,7 +476,23 @@ private:
     }
 
     void finishDrawing() {
-        if (m_points.size() < 2) { deactivate(); return; }
+        // 草稿允许一个点完成，暂不闭合、不转成圆形，也不推断线或面。
+        int minimum = m_shapeType == Shape_Polygon ? 3 : 2;
+        if (m_shapeType == Shape_Draft) minimum = 1;
+        if (m_points.size() < minimum) return;
+        // 面至少由三个不共线的顶点组成；不完整时保留轮廓供补点、撤点。
+        if (m_shapeType == Shape_Polygon)
+        {
+            double area = 0;
+            QPointF origin = m_points.first();
+            for (int i = 0; i < m_points.size(); i++)
+            {
+                QPointF a = m_points[i] - origin;
+                QPointF b = m_points[(i + 1) % m_points.size()] - origin;
+                area += a.x() * b.y() - a.y() * b.x();
+            }
+            if (!qIsFinite(area) || qAbs(area) <= 0.000001) return;
+        }
 
         QPainterPath finalPath;
         finalPath.moveTo(m_points.first());
@@ -306,6 +503,11 @@ private:
             finalPath.closeSubpath();
         }
 
+        if (m_freehandLine)
+        {
+            // 先结束手势，避免录入窗口接管焦点时取消已完成的线。
+            deactivate();
+        }
         triggerSignalAndFinish(finalPath);
     }
 
@@ -327,4 +529,13 @@ private:
     DrawShape m_shapeType;
     QVector<QPointF> m_points;
     QGraphicsPathItem* m_previewItem;
+    bool m_freehandLine = false;
+    bool m_freehandHasLength = false;
+    bool m_resumeAtFreehandEnd = false;
+    bool m_skipFreehandReleasePoint = false;
+    QGraphicsEllipseItem* m_freehandEndMarker = nullptr;
+    QTransform m_freehandViewport;
+    QTimer m_freehandPreviewTimer;
+    QPainterPath m_freehandPreviewPath;
+    QVector<QGraphicsPathItem*> m_freehandPreviewSegments;
 };

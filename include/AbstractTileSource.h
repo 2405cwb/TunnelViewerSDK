@@ -1,5 +1,8 @@
 ﻿#ifndef ABSTRACTTILESOURCE_H
 #define ABSTRACTTILESOURCE_H
+#include "ThumbnailTileDatabase.h"
+#include "TileDatabaseGeometry.h"
+#include <QSharedPointer>
 
 #include <QByteArray>
 #include <QHash>
@@ -28,6 +31,60 @@ struct TileImageData {
 class AbstractTileSource
 {
 public:
+    AbstractTileSource() : m_thumbnailTileDatabase() {}
+    QSharedPointer<TileDatabaseGeometry> cachedGeometry() const { return m_tileGeometry; }
+    virtual int cachedTileSize() const { return tileSize(); }
+    virtual void acceptPreparedGeometry(const QSharedPointer<TileDatabaseGeometry>& geometry,
+        const QSharedPointer<ThumbnailTileDatabase>& thumbnails, int)
+    { m_tileGeometry=geometry;m_thumbnailTileDatabase=thumbnails; }
+    void resetPreparedGeometry() { m_tileGeometry.clear();m_thumbnailTileDatabase.clear(); }
+    // 首次使用时识别一次；旧格式、普通图片及自定义数据源继续沿用原接口。
+    QSharedPointer<TileDatabaseGeometry> tileGeometry() const
+    {
+        if(m_tileGeometry.isNull())
+            m_tileGeometry = TileDatabaseGeometry::acquire(sourceMode() == ImageSourceMode::TileDatabase ? getDbPath() : QString(), totalSize(), tileSize(), useLightweightValidation());
+        return m_tileGeometry;
+    }
+    QSharedPointer<ThumbnailTileDatabase> thumbnailTileDatabase() const
+    {
+        if (m_thumbnailTileDatabase.isNull())
+            m_thumbnailTileDatabase.reset(new ThumbnailTileDatabase(getDbPath(), totalSize(), tileSize(),tileGeometry()));
+        return m_thumbnailTileDatabase;
+    }
+    // 仅公路数据源启用，其他数据源沿用完整校验。
+    virtual bool deferGeometryLoading() const { return false; }
+    virtual bool useLightweightValidation() const { return false; }
+    virtual bool usesTiledThumbnails() const { return thumbnailTileDatabase()->isValid(); }
+    virtual QList<ThumbnailTileData> thumbnailTileDataRange(int firstCol, int lastCol, int firstRow, int lastRow) const
+    {
+        return thumbnailTileDatabase()->readRange(firstCol, lastCol, firstRow, lastRow);
+    }
+    virtual QByteArray thumbnailTileData(int col, int row) const
+    {
+        const QList<ThumbnailTileData> tiles = thumbnailTileDataRange(col, col, row, row);
+        return tiles.isEmpty() ? QByteArray() : tiles.first().data;
+    }
+    void drawThumbnailRegion(QPainter* painter, const QRectF& sourceRect, const QRectF& targetRect) const
+    {
+        QRectF readRect = sourceRect;
+        const QSize size = totalSize();
+        if (!painter || sourceRect.isEmpty() || targetRect.isEmpty() || size.width() <= 0 || size.height() <= 0) return;
+        if (isHMirrored()) readRect.moveLeft(size.width() - sourceRect.right());
+        if (isVMirrored()) readRect.moveTop(size.height() - sourceRect.bottom());
+        if (usesTiledThumbnails())
+        {
+            thumbnailTileDatabase()->draw(painter, readRect, targetRect, isHMirrored(), isVMirrored());
+            return;
+        }
+        QImage image = thumbnailImage();
+        if (image.isNull()) image.load(getThumbnailImage());
+        if (image.isNull() || sourceRect.isEmpty()) return;
+        image = image.mirrored(isHMirrored(), isVMirrored());
+        const qreal sx = image.width() / qreal(size.width());
+        const qreal sy = image.height() / qreal(size.height());
+        painter->drawImage(targetRect, image, QRectF(sourceRect.x()*sx, sourceRect.y()*sy, sourceRect.width()*sx, sourceRect.height()*sy));
+    }
+
 	/* 子类通常由 TunnelSectionItem 接管生命周期 */ virtual ~AbstractTileSource() {}
 	/* 数据源能不能用 */ virtual bool isValid() const = 0;
 	/* 给外部看的原始图片名 */ virtual QString oriImageName() const = 0;
@@ -179,6 +236,9 @@ protected:
 		}
 		return db;
 	}
+private:
+    mutable QSharedPointer<ThumbnailTileDatabase> m_thumbnailTileDatabase;
+    mutable QSharedPointer<TileDatabaseGeometry> m_tileGeometry;
 };
 
 #endif

@@ -19,7 +19,7 @@ public:
 class hnTextureViewportWidget : public QOpenGLWidget
 {
 public:
-    explicit hnTextureViewportWidget(QWidget* parent);
+    explicit hnTextureViewportWidget(QWidget* parent = nullptr);
     ~hnTextureViewportWidget() override;
     void updateTextureDemand(const QSet<TunnelSectionItem*>& items, const QRectF& visibleRect);
     void setTextureDemand(qint64 nImageBytes, qint64 nVisibleBytes = 0);

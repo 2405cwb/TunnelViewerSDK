@@ -84,7 +84,8 @@ enum DrawShape {
     Shape_Polygon = 2,
     Shape_Rectangle = 3,
     Shape_ObliqueRectangle = 4,
-    Shape_ThreePointRectangle = 5
+    Shape_ThreePointRectangle = 5,
+    Shape_Draft = 6 // 只在交互期间使用；业务端确认后转换为点、线或面。
 };
 
 enum ElementType {

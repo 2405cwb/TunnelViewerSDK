@@ -6,6 +6,24 @@ TunnelViewerSDK 是一个基于 **Qt Graphics View** 的连续影像浏览与通
 
 > 当前主要构建环境：**Windows x64 + Visual Studio 2015 / v140 + Qt 5.8.0**
 
+### 2026-12-23 · 通用与隧道 SDK 合并
+
+一个库、一套类型。在同一进程可同时创建通用视图与连续隧道视图，无须按公路或地铁编译 SDK。使用新头文件时请重建静态库及所有调用方，不能与旧版二进制混用。
+
+```cpp
+TiledGraphicsView images(parent);  // 保留默认软件视口、普通图片、ImagePack 和原有 LOD
+TiledGraphicsView tunnel(parent, TiledGraphicsView::PriorityDatabase);
+tunnel.setAsyncRoadNavigation(useDeferredNavigation); // 公路开启，地铁关闭
+tunnel.setHighResolutionThreshold(userPercent);        // 0 表示始终加载原图
+```
+
+- 连续数据库视图默认启用 OpenGL、横向布局、按物理比例加载原图。两种模式共享纹理预算、相机及切片边界、车道对齐、缩略图缓存与可见请求调度。公路数据源可通过 `deferGeometryLoading`、`useLightweightValidation` 和 `createFromInfo` 选择延迟读取及校验方式。原有工厂无需实现新方法。
+- `loadRoute(path, progress, catalog, preloadGeometry)` 允许复用目录和进度；`focusOnImage` 支持等待网格就绪后定位。切换工程前可用 `waitForImageIo()` 等待后台读取。普通视图仍支持切换渲染后端、虚拟序列、网格及标注图层。
+- `setDrawingGeometry(Shape_Line, true)` 启用自由描线；`hasPendingDrawing()` 可检查未完成手势。原有矩形、斜矩形、三点矩形编号为 3、4、5；新增 `Shape_Draft=6` 仅表示待定轮廓，业务端应先确认点、线、面再保存。
+- 图元在内存中统一为自定义覆盖物 7、轨枕 8、拱脚线 9、用户线 10。隧道定位与用户线管理器使用 `TunnelViewerLegacy` 读写旧 7、8；其他管理器保留现代编号。自定义存储应在边界调用 `elementTypeFromPersistedValue` / `elementTypeToPersistedValue`，不要直接强转或批量重写旧库。无需迁移病害数据。
+- VS 工程优先用宿主的 OpenCV（含 ProductMode.props 的隧道目录为 4.6，通用默认 3.2）。可用 `HnCvRoot`、`HnCvVersion` 指定路径和版本号（320 / 460），qmake 用 `HN_CV_ROOT`。ImagePack 功能需在应用目录部署对应的 ImagePack.dll。
+- 回归：Qt 5.8 / VS2015 x64 下在 tests/labels、tests/compat 各运行 qmake、nmake 和生成的测试程序。兼容测试用环境变量 `SdkLocalCv` 指向 OpenCV 3.2 根目录；将 ImagePack.dll 放到测试 EXE 旁，`HN_TEST_PACK` 指向只读 .jph 样例。验证了两套编号读写、矩形/待定轮廓、取消描线、普通图片序列、网格、ImagePack 索引加载和小比例标注。公路、地铁合成四瓦片实测：1.9% 显示编号和中文；10.2% 首次上传四块，热缓存滚动和画线各 12 步均未重复上传整块原图。此结果不代表现场端到端延迟。另用无损瓦片在 100%、125%、150%、200% 四档 DPI 下核对 10 档门槛、原始像素、预览重试和状态栏显示，均通过。
+
 ### 2026-12-22 · 适窗浏览时显示病害注释
 
 公路和地铁共用同一规则：屏幕上 `Type_Disease` 的点、线、面默认不再因缩小而隐藏文字。设备像素比为 2 时，界面 1.9% 对应 Qt 逻辑比例 0.0095，旧版低于 0.01 就只画形状。现在 `labelMinLod()` 对未配置的病害返回 0，其他图元仍返回 0.01。
@@ -298,46 +316,12 @@ C++11
 
 ## 8. OpenCV 依赖
 
-当前 `SDK.pro` 和 `TunnelViewerSDK.vcxproj` 实际引用的是：
+| 默认配置 | 头文件与库的根目录 | Release / Debug |
+| --- | --- | --- |
+| 通用 | `../3rd/opencv3.2.0` | `opencv_world320.lib` / `opencv_world320d.lib` |
+| 隧道宿主（上级目录有 ProductMode.props） | `../3rd/opencv4.6` | `opencv_world460.lib` / `opencv_world460d.lib` |
 
-```text
-../3rd/opencv3.2.0/include
-../3rd/opencv3.2.0/lib
-```
-
-Release：
-
-```text
-opencv_world320.lib
-```
-
-Debug：
-
-```text
-opencv_world320d.lib
-```
-
-因此当前工程实际依赖 **OpenCV 3.2.0**，不是 OpenCV 4.8。
-
-如果你的主工程目录结构类似：
-
-```text
-ProjectRoot/
-├─ 3rd/
-│  └─ opencv3.2.0/
-└─ TunnelViewerSDK/
-```
-
-则可以直接使用现有相对路径。
-
-如果目录不同，需要修改：
-
-```text
-SDK.pro
-TunnelViewerSDK.vcxproj
-```
-
-中的 OpenCV include/lib 路径。
+目录下应有 include 和 lib。请确保宿主、静态库和部署的 DLL 使用同一 OpenCV 版本。自定义路径时，MSBuild 传入 `/p:HnCvRoot=...` 和 `/p:HnCvVersion=320` 或 `460`；qmake 传入 `HN_CV_ROOT=...` 和 `HN_CV_VERSION=320` 或 `460`。无需在两个项目中维护不同的源码。
 
 ---
 
@@ -351,16 +335,14 @@ third_party/ImagePackSDK/ImagePackSdkExample.cpp
 third_party/ImagePackSDK/README.md
 ```
 
-Visual Studio 和 qmake 工程的 Post Build 仍会尝试从：
+构建时若存在以下对应配置的文件，工程会从该路径复制运行库：
 
 ```text
 third_party/ImagePackSDK/bin/x64/Debug/ImagePack.dll
 third_party/ImagePackSDK/bin/x64/Release/ImagePack.dll
 ```
 
-复制 DLL。
-
-因此本地开发机需要准备对应的 ImagePack SDK 运行文件。
+使用 ImagePack 时，需将 DLL 部署到程序目录；单图和普通数据库项目不要求部署。
 
 建议目录：
 
@@ -628,14 +610,7 @@ DefectShapeItem
 
 ### Visual Studio 编译找不到 OpenCV
 
-确认：
-
-```text
-../3rd/opencv3.2.0/include
-../3rd/opencv3.2.0/lib
-```
-
-实际存在。
+按第 8 节核对当前项目实际选择的版本和 include、lib 路径。
 
 ### 编译完成但运行提示找不到 ImagePack.dll
 

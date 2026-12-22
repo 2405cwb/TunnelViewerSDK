@@ -13,7 +13,10 @@ public:
 
 	/* 根据文件路径创建数据源 路径可以是 db 也可以是普通图片 */ virtual AbstractTileSource* create(const QString& filePath) = 0;
 
-	/* 告诉 Controller 扫哪些文件 老项目默认只扫 db */ virtual QStringList sourceFileFilters() const {
+	// 有目录元数据时允许跳过逐库读取，原有工厂沿用 create。
+    virtual AbstractTileSource* createFromInfo(const DbImageInfo& info) { return create(info.dbFilePath); }
+
+    /* 告诉 Controller 扫哪些文件 老项目默认只扫 db */ virtual QStringList sourceFileFilters() const {
 		return QStringList() << "*.db";
 	}
 
