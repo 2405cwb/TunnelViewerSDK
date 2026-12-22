@@ -1,0 +1,10 @@
+QT += widgets testlib
+CONFIG += console c++11 release
+CONFIG -= debug app_bundle
+TARGET = hnLabelCheck
+INCLUDEPATH += ../../include
+SOURCES += hnLabelCheck.cpp
+win32-msvc*:QMAKE_CXXFLAGS += /utf-8
+SDK_LIB = ../../../bin/Release-X64/TunnelViewerSDK.lib
+LIBS += $$quote($$SDK_LIB)
+PRE_TARGETDEPS += $$quote($$SDK_LIB)

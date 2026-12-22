@@ -51,6 +51,7 @@ public:
     bool isRubberBandSelectableByPolicy() const;
     bool isExportableByPolicy() const;
     bool shouldShowLabel() const;
+    // 屏幕文字的逻辑比例门槛，未配置时病害为 0，其他为 0.01。
     qreal labelMinLod() const;
     qreal hitTolerance() const;
     /* 当前 View 模式下是否允许作为拖动目标。显式属性优先，缺省保持旧业务规则。 */
@@ -74,6 +75,7 @@ protected:
     /* 自己负责画几何和文字标签 导出时也复用 */ void paint(QPainter* painter, const QStyleOptionGraphicsItem* option, QWidget* widget) override;
 
 private:
+    qreal resolvedLabelMinLod(bool bScreen) const;
     int m_uuid = 0;
     QString m_name;
     DrawShape m_shape = Shape_Line;

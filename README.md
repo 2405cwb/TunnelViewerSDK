@@ -6,6 +6,16 @@ TunnelViewerSDK 是一个基于 **Qt Graphics View** 的连续影像浏览与通
 
 > 当前主要构建环境：**Windows x64 + Visual Studio 2015 / v140 + Qt 5.8.0**
 
+### 2026-12-22 · 适窗浏览时显示病害注释
+
+公路和地铁共用同一规则：屏幕上 `Type_Disease` 的点、线、面默认不再因缩小而隐藏文字。设备像素比为 2 时，界面 1.9% 对应 Qt 逻辑比例 0.0095，旧版低于 0.01 就只画形状。现在 `labelMinLod()` 对未配置的病害返回 0，其他图元仍返回 0.01。
+
+- `ShowLabel=false` 仍隐藏文字。已有 `LabelMinLod` 优先，按逻辑比例判断，等于门槛时显示；0 表示不设最小比例。
+- 离屏导出（`widget == nullptr`）默认门槛仍是 0.01，显式门槛仍生效。高清切换、纹理缓存和病害存储不变。
+- 重新生成 SDK 并链接宿主程序，不需要迁移数据。要恢复旧版屏幕规则，在创建图元时调用 `item->setAttribute(AnnotationAttributeKey::LabelMinLod, 0.01);`。
+
+**验证**：Qt 5.8.0 / v140 x64 下独立构建 Debug、Release，通过点线面、属性读写、显隐、边界值、非病害和离屏导出的绘制回归。另在 Raster 和 OpenGL 视口核对了 1.9% 文字。复测时先生成默认目录的 Release 库，在 Qt x64 开发环境进入 `tests/labels`，依次执行 `qmake hnLabelCheck.pro`、`nmake`、`release\hnLabelCheck.exe`。测试使用内存图形，不打开业务工程。
+
 **2026-12-22 · [OpenGL 高清滚动与画线优化：接入、内存策略和验证结果](OPENGL_TEXTURE_CACHE.md)**。默认仍为 Raster，使用 OpenGL 数据库切片的项目更新后需重新链接静态库。
 
 ---

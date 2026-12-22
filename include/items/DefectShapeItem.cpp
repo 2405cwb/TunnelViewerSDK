@@ -150,8 +150,9 @@ void DefectShapeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem* o
     // 新属性优先；旧 TunnelViewer 拱脚线仍沿用不显示文字的历史语义。
     if (!shouldShowLabel()) return;
 
-    const double lod = option->levelOfDetailFromTransform(painter->worldTransform());
-    if (lod < labelMinLod()) return;
+    // Qt 离屏绘制时不传视口，保持原导出策略，不套用屏幕病害的默认值。
+    const double dLod = option->levelOfDetailFromTransform(painter->worldTransform());
+    if (dLod < resolvedLabelMinLod(widget != nullptr)) return;
 
     painter->save();
 
@@ -266,9 +267,19 @@ bool DefectShapeItem::shouldShowLabel() const
 
 qreal DefectShapeItem::labelMinLod() const
 {
+    // 对外查询与主视图的实际显示判断保持一致。
+    return resolvedLabelMinLod(true);
+}
+
+qreal DefectShapeItem::resolvedLabelMinLod(bool bScreen) const
+{
+    // 显式配置对屏幕和导出都有效，包括主动设置为零。
     const QVariant value = m_attributes.value(AnnotationAttributeKey::LabelMinLod);
-    // 0.01 是旧版本硬编码阈值，作为默认值可以保证旧工程显示效果不变。
-    return value.isValid() ? qMax<qreal>(0.0, value.toDouble()) : 0.01;
+    if (value.isValid()) return qMax<qreal>(0.0, value.toDouble());
+
+    // 高 DPI 下适窗逻辑比例可能不足 1%，病害文字按屏幕字号绘制，不随图像缩小消失。
+    if (bScreen && m_elementType == Type_Disease) return 0.0;
+    return 0.01;
 }
 
 bool DefectShapeItem::isInteractiveInViewMode(ViewMode mode, bool legacyTunnelLocationMoveEnabled) const
