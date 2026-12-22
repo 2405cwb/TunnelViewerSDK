@@ -4,6 +4,7 @@
 #include <QDebug>
 #include <QtMath> 
 #include <QSet>
+#include "hnTextureViewportWidget.h"
 #include "AsyncImageLoader.h" 
 #include <QStyleOptionGraphicsItem>
 // ============================================================================
@@ -84,7 +85,12 @@ QRectF TunnelSectionItem::boundingRect() const
   
 void TunnelSectionItem::paint(QPainter* painter, const QStyleOptionGraphicsItem* option, QWidget* widget)
 {
-	Q_UNUSED(widget);
+    // 离屏导出、普通单图与 ImagePack 保持原路径。
+    hnTextureViewportWidget* pViewport = dynamic_cast<hnTextureViewportWidget*>(widget);
+    if (pViewport && (!m_source || m_source->sourceMode() != ImageSourceMode::TileDatabase))
+    {
+        pViewport = nullptr;
+    }
 
 	//  核心性能引擎：获取当前在屏幕上“真正暴露（可见）”的物理区域
 	QRectF exposedRect = option->exposedRect;
@@ -112,6 +118,11 @@ void TunnelSectionItem::paint(QPainter* painter, const QStyleOptionGraphicsItem*
 
 	// 2. 表层：绘制高清切片
 	if (!m_loadedTiles.isEmpty()) {
+        // 按镜像后的局部坐标裁掉视口外的预取块，避免提交无效纹理。
+        if (pViewport && painter->worldTransform().isInvertible())
+        {
+            exposedRect = exposedRect.intersected(painter->worldTransform().inverted().mapRect(QRectF(widget->rect())));
+        }
 		QHashIterator<TileKey, QPixmap> i(m_loadedTiles);
 		while (i.hasNext()) {
 			i.next();
@@ -134,8 +145,11 @@ void TunnelSectionItem::paint(QPainter* painter, const QStyleOptionGraphicsItem*
 				// 2. 在物理世界中划定一个绝对精准的“着陆区”
 				QRectF targetRect(key.x, key.y, tileW, tileH);
 
-				// 3. 强行 1:1 像素映射绘制！彻底无视任何 DPI 干扰！
-				painter->drawPixmap(targetRect, i.value(), i.value().rect()); 
+				// 内存紧张时复用屏幕投影；其他情况仍绘制完整源矩形。
+                if (!pViewport || !pViewport->drawScreenTile(painter, targetRect, i.value()))
+                {
+                    painter->drawPixmap(targetRect, i.value(), i.value().rect());
+                }
 			}
 		}
 	}

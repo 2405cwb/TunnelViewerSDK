@@ -6,6 +6,8 @@ TunnelViewerSDK 是一个基于 **Qt Graphics View** 的连续影像浏览与通
 
 > 当前主要构建环境：**Windows x64 + Visual Studio 2015 / v140 + Qt 5.8.0**
 
+**2026-12-22 · [OpenGL 高清滚动与画线优化：接入、内存策略和验证结果](OPENGL_TEXTURE_CACHE.md)**。默认仍为 Raster，使用 OpenGL 数据库切片的项目更新后需重新链接静态库。
+
 ---
 
 ## 1. SDK 职责

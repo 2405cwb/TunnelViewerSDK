@@ -1,5 +1,8 @@
 ﻿win32:CONFIG += win64
 QT       += widgets concurrent sql
+win32:equals(QT_VERSION, 5.8.0):QT += gui-private core-private
+HEADERS += src/hnTextureViewportWidget.h
+SOURCES += src/hnTextureViewportWidget.cpp
 TARGET    = TunnelViewerSDK
 TEMPLATE  = lib
 CONFIG   += staticlib  # 🟢 声明为静态库，方便同事直接集成

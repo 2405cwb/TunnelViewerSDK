@@ -42,6 +42,12 @@
     <ClCompile Include="src\ImagePackReader.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClInclude Include="src\hnTextureViewportWidget.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClCompile Include="src\hnTextureViewportWidget.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="src\TiledGraphicsView.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>

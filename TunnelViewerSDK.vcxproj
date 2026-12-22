@@ -180,6 +180,10 @@
     <ClCompile Include="src\AsyncImageLoader.cpp" />
     <ClCompile Include="src\GridSelectionTool.cpp" />
     <ClCompile Include="src\ImagePackReader.cpp" />
+    <ClInclude Include="src\hnTextureViewportWidget.h" />
+    <ClCompile Include="src\hnTextureViewportWidget.cpp">
+      <AdditionalIncludeDirectories>$(QtInstallDir)\include\QtGui\5.8.0;$(QtInstallDir)\include\QtGui\5.8.0\QtGui;$(QtInstallDir)\include\QtCore\5.8.0;$(QtInstallDir)\include\QtCore\5.8.0\QtCore;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
     <ClCompile Include="src\TiledGraphicsView.cpp" />
     <ClCompile Include="src\TunnelSectionItem.cpp" />
     <ClCompile Include="src\TunnelViewerController.cpp" />

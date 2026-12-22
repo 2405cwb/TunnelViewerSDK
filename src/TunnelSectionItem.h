@@ -78,6 +78,7 @@ public:
 signals:
 	void sigTilesUpdated();
 private:
+    friend class hnTextureViewportWidget; // 仅统计当前切片，不复制像素。
 
   
     // --- 内部辅助函数 --- 

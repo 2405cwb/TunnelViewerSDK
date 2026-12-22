@@ -1,7 +1,7 @@
 ﻿#include "TiledGraphicsView.h"
 #include "../include/tools/AbstractTool.h"
 #include "../include/tools/DefectDrawTool.h"
-#include <QOpenGLWidget>
+#include "hnTextureViewportWidget.h"
 #include <QScrollBar>
 #include <QMouseEvent>
 #include <QPaintEvent>
@@ -1589,6 +1589,11 @@ void TiledGraphicsView::clearImages()
 
     const QList<TunnelSectionItem*> imageItems = m_items;
     m_items.clear();
+    // 清空数据库图层时同步撤销高清预算。
+    if (auto* pViewport = dynamic_cast<hnTextureViewportWidget*>(viewport()))
+    {
+        pViewport->setTextureDemand(0);
+    }
     m_databaseScheduledItems.clear();
     m_databaseLoadedTileCounts.clear();
     m_databaseTotalLoadedTiles = 0;
@@ -1619,6 +1624,11 @@ void TiledGraphicsView::clear()
     m_scene->clear(); // 这会 delete 掉所有的 item（包括 CurtainCompareItem）
     m_curtainItem = nullptr; // scene 已经释放该对象，必须清空悬空指针后再重建。
     m_items.clear();
+    // 清空数据库图层时同步撤销高清预算。
+    if (auto* pViewport = dynamic_cast<hnTextureViewportWidget*>(viewport()))
+    {
+        pViewport->setTextureDemand(0);
+    }
     m_databaseScheduledItems.clear();
     m_databaseLoadedTileCounts.clear();
     m_databaseTotalLoadedTiles = 0;
@@ -1771,6 +1781,12 @@ void TiledGraphicsView::resizeEvent(QResizeEvent* event)
 
 void TiledGraphicsView::paintEvent(QPaintEvent* event)
 {
+    // 仅数据库高清视口按当前已解码尺寸估算需求，不改变高清开启条件。
+    hnTextureViewportWidget* pViewport = dynamic_cast<hnTextureViewportWidget*>(viewport());
+    if (pViewport && m_contentMode == ContentMode::DatabaseTiles)
+    {
+        pViewport->updateTextureDemand(m_databaseScheduledItems, mapToScene(viewport()->rect()).boundingRect());
+    }
 	QElapsedTimer paintTimer;
 	if (sequenceTraceEnabled()) paintTimer.start();
 	QGraphicsView::paintEvent(event);
@@ -2607,7 +2623,8 @@ void TiledGraphicsView::applyRenderBackend()
 		format.setStencilBufferSize(8);
 		format.setSwapBehavior(QSurfaceFormat::DoubleBuffer);
 
-		QOpenGLWidget* glViewport = new QOpenGLWidget(this);
+		// 保留原有表面格式，只在 OpenGL 视口启用数据库纹理复用。
+		QOpenGLWidget* glViewport = new hnTextureViewportWidget(this);
 		glViewport->setFormat(format);
 		glViewport->setUpdateBehavior(QOpenGLWidget::NoPartialUpdate);
 		glViewport->setAutoFillBackground(false);
