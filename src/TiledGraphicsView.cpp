@@ -3206,7 +3206,16 @@ void TiledGraphicsView::startDrawingDefect(DrawShape shapeType)
 	}
 	else if (shapeType == Shape_Draft)
     {
-        DrawModelStr = QStringLiteral(u"\u7ed8\u5236\u75c5\u5bb3");
+        // 隧道草稿右键结束后才选几何类型，保留原来的操作提示。
+        // 普通视图由调用方处理草稿，不假定其快捷键和结束流程。
+        if (usesPriorityTiles())
+        {
+            DrawModelStr = QStringLiteral(u"绘制病害：左键落点，右键完成后选择点 / 线 / 面；Ctrl+Z 撤点，Esc 取消");
+        }
+        else
+        {
+            DrawModelStr = QStringLiteral(u"\u7ed8\u5236\u75c5\u5bb3");
+        }
     }
     else if (shapeType == Shape_Rectangle)
     {
