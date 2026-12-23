@@ -4,6 +4,8 @@
 #include "TunnelGlobal.h"
 
 #include <QGraphicsItem>
+#include <QAtomicInt>
+#include <QElapsedTimer>
 #include <QHash>
 #include <QImage>
 #include <QMutex>
@@ -13,6 +15,21 @@
 
 class ImagePackReader;
 class TiledGraphicsView;
+
+// 换批次只取消尚未开始的任务，已开始任务继续参与去重。
+struct SequenceDecodeRequestState
+{
+    SequenceDecodeRequestState() { queuedAt.start(); }
+    QAtomicInt state { 0 };
+    QElapsedTimer queuedAt;
+    qint64 queueNs = 0;
+    qint64 readNs = -1;
+    qint64 decodeNs = 0;
+    qint64 adjustNs = 0;
+    qint64 completedNs = 0;
+    bool begin() { return state.testAndSetOrdered(0, 1); }
+    bool cancelQueued() { return state.testAndSetOrdered(0, 2); }
+};
 
 // 单帧的轻量元数据。这里只保存定位和解码所需的信息，不持有解码后的图像，
 // 因此工程包含数万张图片时，模型内存仍主要由路径和名称决定。
@@ -41,6 +58,15 @@ public:
     virtual QImage decodeThumbnail(quint64 index, const QSize& target) = 0;
     // 解码指定帧的完整图像。
     virtual QImage decodeFullImage(quint64 index) = 0;
+    virtual QImage decodeFullImageTimed(quint64 index, qint64& readNs, qint64& decodeNs)
+    {
+        QElapsedTimer timer;
+        timer.start();
+        QImage image = decodeFullImage(index);
+        readNs = -1;
+        decodeNs = timer.nsecsElapsed();
+        return image;
+    }
     // 数据源是否支持用缩略图参与快速浏览。
     virtual bool usesThumbnailPreview() const { return true; }
     // 静止浏览时是否必须显示原图。普通文件图片返回 true；ImagePack
@@ -62,6 +88,7 @@ public:
     QImage decodeThumbnail(quint64 index, const QSize& target) override;
     QImage decodeFullImage(quint64 index) override;
     bool requiresFullResolutionWhenIdle() const override { return true; }
+    QImage decodeFullImageTimed(quint64 index, qint64& readNs, qint64& decodeNs) override;
 
 private:
     QVector<SequenceFrameDescriptor> m_frames; // 按采集/输入顺序保存帧元数据。

@@ -15,6 +15,7 @@
 #include <QSharedPointer>
 #include <QThreadPool>
 #include <vector>
+#include <functional>
 #include "TunnelSectionItem.h"
 #include "TunnelGlobal.h"
 #include "DefectManager.h"
@@ -29,11 +30,13 @@ using namespace std;
 
 // 前置声明：减少头文件之间的直接依赖，缩短工程编译时间。
 class AbstractTool;
+class ViewPerformanceRecorder;
 class DefectDrawTool;
 class CurtainCompareItem;
 class ISequenceFrameSource;
 class ImageSequenceModel;
 class SequenceChunkItem;
+struct SequenceDecodeRequestState;
 struct SequenceFrameDescriptor;
 
 /**
@@ -504,6 +507,28 @@ public:
      */
     void updateVisibleTiles();
 
+    // 业务导航提供下一批目标；只预取，不改变视口或坐标。
+    void setSequencePrefetchTargets(const QStringList& imageNames);
+    bool isScrollbarDragging() const;
+    bool isNavigationPreviewActive() const
+    {
+        if (!m_thumbnailPreviewEnabled) return false;
+        if (isScrollbarDragging()) return true;
+        if (m_navigationHighResolutionGuard && m_navigationHighResolutionGuard()) return false;
+        return m_sequenceLinkedPreview || m_navigationBurst;
+    }
+    void setNavigationHighResolutionGuard(const std::function<bool()>& guard) { m_navigationHighResolutionGuard = guard; }
+    void setBrowseSuspended(bool suspended);
+    void setThumbnailPreviewEnabled(bool enabled);
+    bool thumbnailPreviewEnabled() const { return m_thumbnailPreviewEnabled; }
+    void beginPerformanceRecording(const QString& directory, const QString& label, const QString& context);
+    ViewPerformanceRecorder* performanceRecorder() const { return m_viewPerformanceRecorder; }
+    // GUI 线程采样实际重绘与可见高清请求，不触发刷新或解码。
+    void takeSequencePerformance(double& fps, double& paintMs, qint64& hdMs,
+        int& pending, qint64& waitingMs);
+    // 联动视图共享拖动预览状态，松开后立即恢复高清请求。
+    void setNavigationPreviewActive(bool active);
+
     /** @brief 撤销当前绘制工具最后加入的一个绘制点。 */
     void undoLastDrawPoint();
 
@@ -926,6 +951,7 @@ private:
      * 可视区域和前后预加载区域最终都通过该接口统一调度。
      */
     void requestSequenceRange(const QRectF& sceneRect, bool highResolution, int priority);
+    void cancelQueuedSequenceRequests();
 
     /**
      * @brief 生成虚拟序列图片缓存 Key。
@@ -1067,6 +1093,15 @@ private:
      * 这样旧视口遗留的后台任务完成时，不会误删除新视口已经重新发出的同 Key 请求。
      */
     QHash<QString, int> m_sequencePendingRequests;
+    QHash<QString, QSharedPointer<SequenceDecodeRequestState>> m_sequenceRequestStates;
+    QSet<int> m_sequencePrefetchTargets;
+    QVector<int> m_sequencePrefetchOrder;
+    QSet<int> m_sequencePlannedFullFrames;
+    qint64 m_sequenceFullRequestBudget = 0;
+    QRectF m_sequenceWantedRect;
+    bool m_sequenceLinkedPreview = false;
+    bool m_thumbnailPreviewEnabled = true;
+    bool m_userScrollbarNavigationPending = false;
 
     QThreadPool m_sequenceDecodePool;               ///< 缩略图/高清图后台解码线程池。
     SequenceLoadOptions m_sequenceOptions;          ///< 当前序列加载和缓存参数。
@@ -1080,6 +1115,15 @@ private:
     bool m_sequenceLastVisibleCenterValid = false;       ///< 上述中心是否有效。
 
     QElapsedTimer m_sequenceTraceClock;             ///< 序列性能/调度跟踪计时器。
+    QElapsedTimer m_sequencePerformanceClock;
+    ViewPerformanceRecorder* m_viewPerformanceRecorder = nullptr;
+    QElapsedTimer m_sequenceScrollDispatchClock;
+    QElapsedTimer m_sequenceWheelIntervalClock;
+    QElapsedTimer m_sequenceNavigationPaintClock;
+    QElapsedTimer m_sequenceHdReadyPaintClock;
+    int m_sequencePaintCount = 0;
+    qint64 m_sequencePaintNanoseconds = 0;
+    qint64 m_sequenceLastHdLatencyMs = -1;
     QHash<QString, qint64> m_sequenceLastTraceMs;   ///< 各类调试日志最后输出时间，用于限频。
     qint64 m_sequenceLastViewportTraceMs = -1000;   ///< 最近一次视口调试日志时间。
 
@@ -1106,6 +1150,11 @@ private:
      * 一段时间没有新按键后再恢复高清请求，避免快速浏览时反复解码高清大图。
      */
     QTimer* m_navigationSettleTimer = nullptr;
+    QElapsedTimer m_navigationInputClock;
+    bool m_navigationBurst = false;
+    bool m_browseSuspended = false;
+    std::function<bool()> m_navigationHighResolutionGuard;
+    void markNavigationActivity();
 
     LayoutOrientation m_orientation;                ///< 图片序列拼接方向。
     RenderBackend m_renderBackend = RenderBackend_Raster; ///< 当前渲染后端。

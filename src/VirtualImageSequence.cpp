@@ -6,6 +6,7 @@
 #include <QBuffer>
 #include <QDir>
 #include <QFileInfo>
+#include <QFile>
 #include <QImageReader>
 #include <QPainter>
 #include <QStyleOptionGraphicsItem>
@@ -13,6 +14,22 @@
 #include <climits>
 
 namespace {
+// 保持 QFile 的流式读取方式，仅记录底层读取调用耗时，不重复读图。
+class TimedImageFile : public QFile
+{
+public:
+    explicit TimedImageFile(const QString& path) : QFile(path) {}
+    qint64 readNs = 0;
+protected:
+    qint64 readData(char* data, qint64 size) override
+    {
+        QElapsedTimer timer;
+        timer.start();
+        const qint64 result = QFile::readData(data, size);
+        readNs += timer.nsecsElapsed();
+        return result;
+    }
+};
 QImage decodeWithReader(QImageReader& reader, const QSize& target)
 {
     reader.setAutoTransform(true);
@@ -101,6 +118,25 @@ QImage FileSequenceFrameSource::decodeFullImage(quint64 index)
 {
     const SequenceFrameDescriptor frame = descriptor(index);
     return frame.filePath.isEmpty() ? QImage() : decodeScaledFile(frame.filePath, QSize());
+}
+
+QImage FileSequenceFrameSource::decodeFullImageTimed(quint64 index, qint64& readNs, qint64& decodeNs)
+{
+    // 单次读图中分别统计读取和解码时间。
+    QElapsedTimer timer;
+    timer.start();
+    TimedImageFile file(descriptor(index).filePath);
+    const bool opened = file.open(QIODevice::ReadOnly);
+    const qint64 openNs = timer.nsecsElapsed();
+    QImage image;
+    if (opened)
+    {
+        QImageReader reader(&file);
+        image = decodeWithReader(reader, QSize());
+    }
+    readNs = openNs + file.readNs;
+    decodeNs = qMax<qint64>(0, timer.nsecsElapsed() - readNs);
+    return image;
 }
 
 QSharedPointer<PackSequenceFrameSource> PackSequenceFrameSource::create(

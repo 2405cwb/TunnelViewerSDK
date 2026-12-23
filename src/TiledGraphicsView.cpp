@@ -3,6 +3,7 @@
 #include "TiledGraphicsView.h"
 #include "ImageAcquisitionOverlay.h"
 #include "../include/tools/AbstractTool.h"
+#include "../include/ViewPerformanceRecorder.h"
 #include "../include/tools/DefectDrawTool.h"
 #include "hnTextureViewportWidget.h"
 #include <QScrollBar>
@@ -183,30 +184,39 @@ class SequenceDecodeTask : public QRunnable
 public:
     SequenceDecodeTask(TiledGraphicsView* view, const QSharedPointer<ISequenceFrameSource>& source,
         int sourceIndex, bool highResolution, int generation, int requestSerial,
-		int thumbnailMaxEdge, const ImageDisplayAdjustments& adjustments)
+		int thumbnailMaxEdge, const ImageDisplayAdjustments& adjustments,
+        const QSharedPointer<SequenceDecodeRequestState>& state)
         : m_view(view), m_source(source), m_sourceIndex(sourceIndex),
 		  m_highResolution(highResolution), m_generation(generation), m_requestSerial(requestSerial),
 		  m_thumbnailMaxEdge(thumbnailMaxEdge),
-		  m_adjustments(adjustments)
+		  m_adjustments(adjustments), m_state(state)
     {
         setAutoDelete(true);
     }
 
     void run() override
     {
+        if (!m_state->begin()) return;
+        m_state->queueNs = m_state->queuedAt.nsecsElapsed();
 		QElapsedTimer decodeTimer;
 		decodeTimer.start();
 		if (sequenceTraceEnabled())
 			qInfo().noquote() << "[HN_SEQUENCE_TRACE][DECODE_BEGIN]"
 				<< "index=" << m_sourceIndex << "high=" << m_highResolution
-				<< "layoutGen=" << m_generation << "request=" << m_requestSerial;
+				<< "layoutGen=" << m_generation << "request=" << m_requestSerial
+                << "queueMs=" << m_state->queuedAt.elapsed();
         QImage image;
         if (!m_source.isNull()) {
             image = m_highResolution
-                ? m_source->decodeFullImage(static_cast<quint64>(m_sourceIndex))
+                ? m_source->decodeFullImageTimed(static_cast<quint64>(m_sourceIndex), m_state->readNs, m_state->decodeNs)
                 : m_source->decodeThumbnail(static_cast<quint64>(m_sourceIndex), QSize(m_thumbnailMaxEdge, m_thumbnailMaxEdge));
         }
+        if (!m_highResolution) m_state->decodeNs = decodeTimer.nsecsElapsed();
+        QElapsedTimer adjustTimer;
+        adjustTimer.start();
 		applyImageAdjustments(image, m_adjustments);
+        m_state->adjustNs = adjustTimer.nsecsElapsed();
+        m_state->completedNs = m_state->queuedAt.nsecsElapsed();
 		if (sequenceTraceEnabled())
 			qInfo().noquote() << "[HN_SEQUENCE_TRACE][DECODE_END]"
 				<< "index=" << m_sourceIndex << "high=" << m_highResolution
@@ -229,6 +239,7 @@ private:
 	int m_requestSerial = 0;
     int m_thumbnailMaxEdge = 1024;
 	ImageDisplayAdjustments m_adjustments;
+    QSharedPointer<SequenceDecodeRequestState> m_state;
 };
 }
 
@@ -309,6 +320,7 @@ TiledGraphicsView::TiledGraphicsView(QWidget* parent, LoadingPolicy policy)
 	m_sequencePreviewCache.setMemoryLimitBytes(64LL * 1024LL * 1024LL);
 	m_sequenceFullCache.setMemoryLimitBytes(192LL * 1024LL * 1024LL);
 	m_sequenceTraceClock.start();
+    m_sequencePerformanceClock.start();
 	m_curDrawShape = Shape_Line;
 
     // ?? 看门狗： 
@@ -395,6 +407,8 @@ TiledGraphicsView::~TiledGraphicsView()
 { 
     clear();
 	m_sequenceDecodePool.waitForDone();
+    delete m_viewPerformanceRecorder;
+    m_viewPerformanceRecorder = nullptr;
 	if (m_ownsCurrentTool && m_currentTool && m_currentTool != m_defaultDrawTool) {
 		delete m_currentTool;
 	}
@@ -1247,6 +1261,8 @@ bool TiledGraphicsView::loadVirtualSequence(const QSharedPointer<ISequenceFrameS
 	if (source.isNull() || source->frameCount() == 0) return false;
 	clear();
 	m_contentMode = ContentMode::VirtualSequence;
+    if (source->requiresFullResolutionWhenIdle() && m_renderBackend == RenderBackend_Raster)
+        setViewportUpdateMode(QGraphicsView::MinimalViewportUpdate);
 	m_orientation = orientation;
 	m_sequenceSource = source;
 	m_sequenceOptions = options;
@@ -1267,7 +1283,8 @@ bool TiledGraphicsView::loadVirtualSequence(const QSharedPointer<ISequenceFrameS
 	m_sequenceDecodePool.setMaxThreadCount(options.maxDecodeJobs > 0 ? options.maxDecodeJobs : idealJobs);
 	// 预览和高清分开预算，避免少量大高清图把高速浏览所需的缩略图全部逐出。
 	const qint64 totalBudget = m_sequenceOptions.decodedCacheBytes;
-	const qint64 previewBudget = qMax<qint64>(4LL * 1024LL * 1024LL, totalBudget / 4);
+	const qint64 previewBudget = qMax<qint64>(4LL * 1024LL * 1024LL,
+        totalBudget / (source->requiresFullResolutionWhenIdle() ? 16 : 4));
 	const qint64 fullBudget = qMax<qint64>(1LL * 1024LL * 1024LL, totalBudget - previewBudget);
 	m_sequencePreviewCache.setMemoryLimitBytes(previewBudget);
 	m_sequenceFullCache.setMemoryLimitBytes(fullBudget);
@@ -1349,26 +1366,45 @@ QString TiledGraphicsView::sequenceCacheKey(int sourceIndex, bool highResolution
 
 bool TiledGraphicsView::sequenceUsesThumbnailPreview() const
 {
-	return !m_sequenceSource.isNull() && m_sequenceSource->usesThumbnailPreview();
+    // 仅在视图和数据源都支持时使用缩略图。
+	return m_thumbnailPreviewEnabled && !m_sequenceSource.isNull() && m_sequenceSource->usesThumbnailPreview();
 }
 
 bool TiledGraphicsView::sequenceShouldUseHighResolution(qreal lod) const
 {
+    // 导航预览结束后按数据源策略恢复高清。
 	if (m_sequenceSource.isNull()) return false;
 	if (!sequenceUsesThumbnailPreview()) return true;
-	if (m_sequenceSource->requiresFullResolutionWhenIdle()) return !m_isFastScrolling;
+	if (isNavigationPreviewActive()) return false;
+	if (m_sequenceSource->requiresFullResolutionWhenIdle())
+        return !m_sequenceLinkedPreview && !isScrollbarDragging();
 	return !m_isFastScrolling && lod >= 0.45;
 }
 
 void TiledGraphicsView::requestSequenceImage(int sourceIndex, bool highResolution, int priority)
 {
+    // 暂停期间不发新请求，禁用预览时始终请求高清图。
+	if (m_browseSuspended) return;
+	if (!m_thumbnailPreviewEnabled) highResolution = true;
+	if (highResolution && isNavigationPreviewActive() && sequenceUsesThumbnailPreview()) return;
 	if (m_contentMode != ContentMode::VirtualSequence || m_sequenceSource.isNull()
 		|| sourceIndex < 0 || sourceIndex >= imageCount()) return;
+    if (highResolution && m_sequenceSource->requiresFullResolutionWhenIdle()
+        && !m_sequencePlannedFullFrames.contains(sourceIndex))
+    {
+        const QSize size = m_sequenceModel->descriptor(sourceIndex).imageSize;
+        const qint64 estimate = static_cast<qint64>(size.width()) * size.height() * 4;
+        if (priority < 10 && estimate > m_sequenceFullRequestBudget) return;
+        m_sequencePlannedFullFrames.insert(sourceIndex);
+        m_sequenceFullRequestBudget -= estimate;
+    }
 	const QString key = sequenceCacheKey(sourceIndex, highResolution);
 	ImageCacheManager& targetCache = highResolution ? m_sequenceFullCache : m_sequencePreviewCache;
 	if (targetCache.contains(key)
-		|| m_sequencePendingRequests.value(key, -1) == m_sequenceRequestSerial) return;
+		|| m_sequencePendingRequests.contains(key)) return;
 	m_sequencePendingRequests.insert(key, m_sequenceRequestSerial);
+    QSharedPointer<SequenceDecodeRequestState> state(new SequenceDecodeRequestState());
+    m_sequenceRequestStates.insert(key, state);
 	if (sequenceTraceEnabled())
 	{
 		const SequenceFrameDescriptor descriptor = imageDescriptor(sourceIndex);
@@ -1380,18 +1416,26 @@ void TiledGraphicsView::requestSequenceImage(int sourceIndex, bool highResolutio
 	}
 	m_sequenceDecodePool.start(new SequenceDecodeTask(this, m_sequenceSource, sourceIndex,
 		highResolution, m_sequenceGeneration, m_sequenceRequestSerial,
-		m_sequenceOptions.thumbnailMaxEdge, m_imageAdjustments), priority);
+		m_sequenceOptions.thumbnailMaxEdge, m_imageAdjustments, state), priority);
 }
 
 QImage TiledGraphicsView::sequenceImageForPaint(int sourceIndex, bool highResolution)
 {
 	if (m_contentMode != ContentMode::VirtualSequence) return QImage();
+	if (!m_thumbnailPreviewEnabled) highResolution = true;
+	// 拖动中优先绘制小图；停止后恢复原图，减少大图缩放占用。
+	if (isNavigationPreviewActive() && sequenceUsesThumbnailPreview())
+	{
+		highResolution = false;
+		if (QImage* thumb = m_sequencePreviewCache.object(sequenceCacheKey(sourceIndex, false))) return *thumb;
+		requestSequenceImage(sourceIndex, false, 10);
+	}
 	// 已经缓存的原图始终优先使用，进入快速浏览不能把清晰图降级成缩略图。
 	const QString fullKey = sequenceCacheKey(sourceIndex, true);
 	if (QImage* full = m_sequenceFullCache.object(fullKey)) return *full;
 	if (highResolution)
 	{
-		requestSequenceImage(sourceIndex, true, 2);
+		requestSequenceImage(sourceIndex, true, 10);
 	}
 	if (!sequenceUsesThumbnailPreview()) return QImage();
 	// 原图尚未完成时继续显示缩略图，解码完成后由回调触发无缝重绘。
@@ -1414,13 +1458,16 @@ QImage TiledGraphicsView::sequenceImageForPaint(int sourceIndex, bool highResolu
 				<< "active=" << m_sequenceDecodePool.activeThreadCount();
 		}
 	}
-	requestSequenceImage(sourceIndex, false, 1);
+    // 高清优先时复用已有预览，不额外重复读取同一 JPEG。
+    if (!highResolution || !m_sequenceSource->requiresFullResolutionWhenIdle())
+	    requestSequenceImage(sourceIndex, false, 1);
 	return QImage();
 }
 
 void TiledGraphicsView::onSequenceImageDecoded(int sourceIndex, bool highResolution, int generation,
 	int requestSerial, QImage image)
 {
+    ViewPerformanceScope callbackScope(m_viewPerformanceRecorder, QStringLiteral("image_callback"));
 	// A result from a cleared/reloaded sequence must not remove the pending flag
 	// of a newer request that happens to use the same frame index.
 	if (generation != m_sequenceGeneration || m_contentMode != ContentMode::VirtualSequence)
@@ -1453,8 +1500,34 @@ void TiledGraphicsView::onSequenceImageDecoded(int sourceIndex, bool highResolut
 	}
 	if (ownsPendingRequest)
 	{
+		const auto state = m_sequenceRequestStates.value(key);
+        if (state && m_viewPerformanceRecorder)
+        {
+            const QString prefix = highResolution ? QStringLiteral("hd_") : QStringLiteral("preview_");
+            const QString detail = QStringLiteral("frame=%1; request=%2; failed=%3")
+                .arg(sourceIndex).arg(requestSerial).arg(image.isNull());
+            m_viewPerformanceRecorder->record(prefix + QStringLiteral("queue"), state->queueNs / 1000000.0, detail);
+            m_viewPerformanceRecorder->record(prefix + QStringLiteral("file_read"), state->readNs / 1000000.0, detail);
+            m_viewPerformanceRecorder->record(prefix + QStringLiteral("decode"), state->decodeNs / 1000000.0, detail);
+            m_viewPerformanceRecorder->record(prefix + QStringLiteral("adjust"), state->adjustNs / 1000000.0, detail);
+            m_viewPerformanceRecorder->record(prefix + QStringLiteral("gui_delivery"),
+                qMax<qint64>(0, state->queuedAt.nsecsElapsed() - state->completedNs) / 1000000.0, detail);
+        }
+		if (highResolution && !image.isNull() && state && viewport()
+			&& m_sequenceModel->frameRect(sourceIndex).intersects(
+				mapToScene(viewport()->rect()).boundingRect()))
+			m_sequenceLastHdLatencyMs = state->queuedAt.elapsed();
 		m_sequencePendingRequests.remove(key);
+        m_sequenceRequestStates.remove(key);
 	}
+    if (!highResolution && !m_thumbnailPreviewEnabled) return;
+    if (!m_sequenceModel.isNull() && !m_sequenceWantedRect.isEmpty()
+        && !m_sequenceModel->frameRect(sourceIndex).intersects(m_sequenceWantedRect)
+        && !m_sequencePrefetchTargets.contains(sourceIndex)) return;
+    if (highResolution && m_sequenceSource->requiresFullResolutionWhenIdle()
+        && !m_sequencePlannedFullFrames.contains(sourceIndex)
+        && (!viewport() || !m_sequenceModel->frameRect(sourceIndex).intersects(
+            mapToScene(viewport()->rect()).boundingRect()))) return;
 	if (image.isNull())
 	{
 		const SequenceFrameDescriptor descriptor = imageDescriptor(sourceIndex);
@@ -1465,6 +1538,21 @@ void TiledGraphicsView::onSequenceImageDecoded(int sourceIndex, bool highResolut
 	}
 	const qint64 byteCost = qMax<qint64>(1, static_cast<qint64>(image.bytesPerLine()) * image.height());
 	ImageCacheManager& targetCache = highResolution ? m_sequenceFullCache : m_sequencePreviewCache;
+    // 后台预取不能挤掉用户正在绘制的图片。先提升可见图片的 LRU 位置。
+    const QRectF visibleRect = viewport() ? mapToScene(viewport()->rect()).boundingRect() : QRectF();
+    if (highResolution && !m_sequenceModel->frameRect(sourceIndex).intersects(visibleRect))
+    {
+        qint64 visibleBytes = 0;
+        const int first = m_sequenceModel->firstVisualIndexIntersecting(visibleRect);
+        const int last = m_sequenceModel->lastVisualIndexIntersecting(visibleRect);
+        for (int visual = first; visual >= 0 && visual <= last; ++visual)
+        {
+            QImage* cached = m_sequenceFullCache.object(sequenceCacheKey(
+                m_sequenceModel->sourceIndexForVisualIndex(visual), true));
+            if (cached) visibleBytes += static_cast<qint64>(cached->bytesPerLine()) * cached->height();
+        }
+        if (visibleBytes + byteCost > targetCache.memoryLimitBytes()) return;
+    }
 	targetCache.insert(key, new QImage(image),
 		static_cast<int>(qMin<qint64>(INT_MAX, (byteCost + 1023) / 1024)));
 	emit sigSequenceImageReady(sourceIndex, highResolution);
@@ -1472,7 +1560,7 @@ void TiledGraphicsView::onSequenceImageDecoded(int sourceIndex, bool highResolut
 		? m_sequenceModel->visualIndexForSourceIndex(sourceIndex) / m_sequenceOptions.chunkFrameCount : 0;
 	const bool validChunk = chunkIndex >= 0 && chunkIndex < m_sequenceChunks.size()
 		&& m_sequenceChunks.at(chunkIndex);
-	if (validChunk) m_sequenceChunks.at(chunkIndex)->update();
+	if (validChunk) m_sequenceChunks.at(chunkIndex)->update(m_sequenceModel->frameRect(sourceIndex));
 	const QRectF visibleSceneRect = viewport()
 		? mapToScene(viewport()->rect()).boundingRect() : QRectF();
 	const bool visible = !m_sequenceModel.isNull()
@@ -1480,7 +1568,11 @@ void TiledGraphicsView::onSequenceImageDecoded(int sourceIndex, bool highResolut
 	// A decoded visible frame must repaint the viewport even if Qt loses or
 	// coalesces the chunk's local dirty region. This is the same repaint that a
 	// minimize/restore was previously forcing externally.
-	if (visible && viewport()) viewport()->update();
+	if (visible && viewport())
+	{
+        if (highResolution && m_viewPerformanceRecorder) m_sequenceHdReadyPaintClock.start();
+        viewport()->update(mapFromScene(m_sequenceModel->frameRect(sourceIndex)).boundingRect().adjusted(-2, -2, 2, 2));
+    }
 	if (sequenceTraceEnabled())
 		qInfo().noquote() << "[HN_SEQUENCE_TRACE][CACHE_INSERT]"
 			<< "index=" << sourceIndex << "high=" << highResolution
@@ -1504,7 +1596,19 @@ void TiledGraphicsView::requestSequenceRange(const QRectF& sceneRect, bool highR
 		? (visibleRect.isEmpty() ? sceneRect.height() : visibleRect.height())
 		: (visibleRect.isEmpty() ? sceneRect.width() : visibleRect.width()));
 
-	for (int visual = first; visual <= last; ++visual) {
+    QVector<QPair<qreal, int>> orderedFrames;
+    for (int visual = first; visual <= last; ++visual)
+    {
+        const int sourceIndex = m_sequenceModel->sourceIndexForVisualIndex(visual);
+        const QRectF frameRect = m_sequenceModel->frameRect(sourceIndex);
+        const qreal distance = qAbs(isVerticalLayout(m_orientation)
+            ? frameRect.center().y() - focus.y() : frameRect.center().x() - focus.x());
+        orderedFrames.append(qMakePair(distance, visual));
+    }
+    std::sort(orderedFrames.begin(), orderedFrames.end());
+    for (const QPair<qreal, int>& frame : orderedFrames)
+    {
+        const int visual = frame.second;
 		const int sourceIndex = m_sequenceModel->sourceIndexForVisualIndex(visual);
 		const QRectF frameRect = m_sequenceModel->frameRect(sourceIndex);
 		const qreal distance = qAbs(isVerticalLayout(m_orientation)
@@ -1517,12 +1621,130 @@ void TiledGraphicsView::requestSequenceRange(const QRectF& sceneRect, bool highR
 	}
 }
 
+void TiledGraphicsView::cancelQueuedSequenceRequests()
+{
+    // 与工作线程原子竞争开始状态，不能清空仍在解码的去重记录。
+    auto it = m_sequenceRequestStates.begin();
+    while (it != m_sequenceRequestStates.end())
+    {
+        if (it.value()->cancelQueued())
+        {
+            m_sequencePendingRequests.remove(it.key());
+            it = m_sequenceRequestStates.erase(it);
+        }
+        else ++it;
+    }
+    m_sequenceDecodePool.clear();
+}
+
+void TiledGraphicsView::setSequencePrefetchTargets(const QStringList& imageNames)
+{
+    // 按调用方指定的顺序去重预取目标。
+    if (m_contentMode != ContentMode::VirtualSequence || m_sequenceModel.isNull()) return;
+    QSet<int> targets;
+    QVector<int> order;
+    for (const QString& name : imageNames)
+    {
+        const int index = m_sequenceModel->sourceIndexForName(name);
+        if (index >= 0 && !targets.contains(index))
+        {
+            targets.insert(index);
+            order.append(index);
+        }
+    }
+    if (order == m_sequencePrefetchOrder) return;
+    m_sequencePrefetchTargets = targets;
+    m_sequencePrefetchOrder = order;
+    m_sequenceScheduleAnchorValid = false;
+    updateVisibleTiles();
+}
+
+bool TiledGraphicsView::isScrollbarDragging() const
+{
+    // 横纵滚动条拖动都算快速导航。
+    return verticalScrollBar()->isSliderDown() || horizontalScrollBar()->isSliderDown();
+}
+
+void TiledGraphicsView::markNavigationActivity()
+{
+    // 单次翻页立即请求高清，只有连续快速输入才进入预览状态。
+    m_navigationBurst = m_navigationInputClock.isValid() && m_navigationInputClock.elapsed() < 150;
+    m_navigationInputClock.start();
+}
+
+void TiledGraphicsView::setBrowseSuspended(bool suspended)
+{
+    // 暂停时撤销排队任务，恢复时重新检查视口。
+    if (m_browseSuspended == suspended) return;
+    m_browseSuspended = suspended;
+    m_sequenceScheduleAnchorValid = false;
+    if (suspended)
+    {
+        if (m_debounceTimer) m_debounceTimer->stop();
+        if (m_navigationSettleTimer) m_navigationSettleTimer->stop();
+        cancelQueuedSequenceRequests();
+        m_navigationBurst = false;
+        m_sequenceLinkedPreview = false;
+    }
+    else updateVisibleTiles();
+}
+
+void TiledGraphicsView::setNavigationPreviewActive(bool active)
+{
+    // 退出联动预览时清除连续导航状态。
+    if (!m_thumbnailPreviewEnabled) active = false;
+    if (!active)
+    {
+        m_navigationBurst = false;
+        m_navigationInputClock.invalidate();
+    }
+    if (m_sequenceLinkedPreview == active) return;
+    m_sequenceLinkedPreview = active;
+    m_sequenceScheduleAnchorValid = false;
+    updateVisibleTiles();
+}
+
+void TiledGraphicsView::setThumbnailPreviewEnabled(bool enabled)
+{
+    if (m_thumbnailPreviewEnabled == enabled) return;
+    m_thumbnailPreviewEnabled = enabled;
+    // 取消尚未开始的旧请求，正在解码的缩略图完成后也不再显示。
+    cancelQueuedSequenceRequests();
+    m_sequencePreviewCache.clear();
+    m_navigationBurst = false;
+    m_sequenceLinkedPreview = false;
+    m_navigationInputClock.invalidate();
+    m_sequenceScheduleAnchorValid = false;
+    updateVisibleTiles();
+    viewport()->update();
+}
+
 void TiledGraphicsView::clearVirtualSequence()
 {
+    m_navigationBurst = false;
+    m_navigationInputClock.invalidate();
+    if (m_viewPerformanceRecorder) m_viewPerformanceRecorder->flush();
+    m_sequenceScrollDispatchClock.invalidate();
+    m_sequenceWheelIntervalClock.invalidate();
+    m_sequenceNavigationPaintClock.invalidate();
+    m_sequenceHdReadyPaintClock.invalidate();
+    m_sequencePerformanceClock.restart();
+    m_sequencePaintCount = 0;
+    m_sequencePaintNanoseconds = 0;
+    m_sequenceLastHdLatencyMs = -1;
+    setViewportUpdateMode(QGraphicsView::FullViewportUpdate);
 	++m_sequenceGeneration;
 	++m_sequenceRequestSerial;
-	m_sequenceDecodePool.clear();
+    cancelQueuedSequenceRequests();
 	m_sequencePendingRequests.clear();
+    m_sequenceRequestStates.clear();
+    m_sequencePrefetchTargets.clear();
+    m_sequencePrefetchOrder.clear();
+    m_sequencePlannedFullFrames.clear();
+    m_sequenceFullRequestBudget = 0;
+    m_sequenceWantedRect = QRectF();
+    m_sequenceLinkedPreview = false;
+    m_userScrollbarNavigationPending = false;
 	m_sequencePreviewCache.clear();
 	m_sequenceFullCache.clear();
 	m_sequenceScheduleAnchorVisibleRect = QRectF();
@@ -1798,17 +2020,17 @@ void TiledGraphicsView::scrollContentsBy(int dx, int dy)
     // 数据库连续浏览使用按视口调度的加载策略。
     if (usesPriorityTiles()) return databaseScrollContentsBy(dx, dy);
     QGraphicsView::scrollContentsBy(dx, dy);
+    if (isScrollbarDragging())
+    {
+        // 鼠标事件只移动视口，位置联动与图像请求合并到下一次定时更新。
+        if (!m_debounceTimer->isActive()) m_debounceTimer->start();
+        return;
+    }
     // 双视图程序同步由防抖计时器统一发布位置，避免同一位置连续计算两次。
     if (!m_isSynchronizingViewPosition)
     {
         emitViewCenterChanged();
     }
-	if (horizontalScrollBar()->isSliderDown() || verticalScrollBar()->isSliderDown())
-	{
-		emitUserViewBottomAnchorChanged();
-		m_debounceTimer->start();
-		return;
-	}
 	
     // 触发防抖更新 (LOD 计算)
     m_debounceTimer->start();
@@ -1854,15 +2076,35 @@ void TiledGraphicsView::paintEvent(QPaintEvent* event)
 {
     // 数据库连续浏览使用按视口调度的加载策略。
     if (usesPriorityTiles()) return databasePaintEvent(event);
-    // 仅数据库高清视口按当前已解码尺寸估算需求，不改变高清开启条件。
+    // 按当前已解码尺寸估算纹理需求，不改变高清开启条件。
     hnTextureViewportWidget* pViewport = dynamic_cast<hnTextureViewportWidget*>(viewport());
     if (pViewport && m_contentMode == ContentMode::DatabaseTiles)
     {
         pViewport->updateTextureDemand(m_databaseScheduledItems, mapToScene(viewport()->rect()).boundingRect());
     }
+    else if (pViewport && m_contentMode == ContentMode::VirtualSequence)
+    {
+        // 连续影像按高清和预览缓存计费，不扫描整条路线。
+        pViewport->setTextureDemand(m_sequenceFullCache.usedBytesApprox() + m_sequencePreviewCache.usedBytesApprox());
+    }
 	QElapsedTimer paintTimer;
-	if (sequenceTraceEnabled()) paintTimer.start();
+	paintTimer.start();
 	QGraphicsView::paintEvent(event);
+	if (m_contentMode == ContentMode::VirtualSequence)
+	{
+		++m_sequencePaintCount;
+		m_sequencePaintNanoseconds += paintTimer.nsecsElapsed();
+        if (m_viewPerformanceRecorder)
+        {
+            m_viewPerformanceRecorder->record(QStringLiteral("paint"), paintTimer.nsecsElapsed() / 1000000.0);
+            if (m_sequenceNavigationPaintClock.isValid())
+                m_viewPerformanceRecorder->record(QStringLiteral("scroll_to_next_paint"), m_sequenceNavigationPaintClock.nsecsElapsed() / 1000000.0);
+            if (m_sequenceHdReadyPaintClock.isValid())
+                m_viewPerformanceRecorder->record(QStringLiteral("hd_ready_to_next_paint"), m_sequenceHdReadyPaintClock.nsecsElapsed() / 1000000.0);
+        }
+        m_sequenceNavigationPaintClock.invalidate();
+        m_sequenceHdReadyPaintClock.invalidate();
+	}
 	if (sequenceTraceEnabled() && m_contentMode == ContentMode::VirtualSequence)
 	{
 		const qint64 now = m_sequenceTraceClock.elapsed();
@@ -1878,6 +2120,46 @@ void TiledGraphicsView::paintEvent(QPaintEvent* event)
 				<< "elapsedMs=" << paintTimer.elapsed();
 		}
 	}
+}
+
+void TiledGraphicsView::beginPerformanceRecording(const QString& directory, const QString& label, const QString& context)
+{
+    // 新建记录前结束上一次采样。
+    delete m_viewPerformanceRecorder;
+    m_viewPerformanceRecorder = new ViewPerformanceRecorder(directory, label, context, this);
+}
+
+void TiledGraphicsView::takeSequencePerformance(double& fps, double& paintMs,
+    qint64& hdMs, int& pending, qint64& waitingMs)
+{
+    // 按实际采样时长换算帧率，空周期按零处理。
+    const qint64 elapsed = m_sequencePerformanceClock.restart();
+    fps = elapsed > 0 ? m_sequencePaintCount * 1000.0 / elapsed : 0.0;
+    paintMs = m_sequencePaintCount > 0
+        ? m_sequencePaintNanoseconds / (1000000.0 * m_sequencePaintCount) : 0.0;
+    hdMs = m_sequenceLastHdLatencyMs;
+    pending = 0;
+    waitingMs = 0;
+    m_sequencePaintCount = 0;
+    m_sequencePaintNanoseconds = 0;
+    if (m_contentMode != ContentMode::VirtualSequence || m_sequenceModel.isNull())
+    {
+        fps = paintMs = 0.0;
+        hdMs = -1;
+        return;
+    }
+    const QRectF visible = mapToScene(viewport()->rect()).boundingRect();
+    const int first = m_sequenceModel->firstVisualIndexIntersecting(visible);
+    const int last = m_sequenceModel->lastVisualIndexIntersecting(visible);
+    for (int visual = first; visual >= 0 && visual <= last; ++visual)
+    {
+        const int index = m_sequenceModel->sourceIndexForVisualIndex(visual);
+        const auto state = m_sequenceRequestStates.value(sequenceCacheKey(index, true));
+        if (!state) continue;
+        ++pending;
+        waitingMs = qMax(waitingMs, state->queuedAt.elapsed());
+    }
+    if (m_viewPerformanceRecorder) m_viewPerformanceRecorder->sample(fps, paintMs, hdMs, pending, waitingMs);
 }
 
 bool TiledGraphicsView::stepVirtualSequenceFrame(int visualDelta)
@@ -2000,6 +2282,10 @@ bool TiledGraphicsView::stepSingleFrame(int visualDelta)
 void TiledGraphicsView::wheelEvent(QWheelEvent* event) {
     // 数据库连续浏览使用按视口调度的加载策略。
     if (usesPriorityTiles()) return databaseWheelEvent(event);
+    ViewPerformanceScope performanceScope(m_viewPerformanceRecorder, QStringLiteral("wheel_handler"));
+    if (m_viewPerformanceRecorder && m_sequenceWheelIntervalClock.isValid())
+        m_viewPerformanceRecorder->record(QStringLiteral("wheel_input_interval"), m_sequenceWheelIntervalClock.elapsed());
+    m_sequenceWheelIntervalClock.start();
     // ---------------------------------------------------------
      // ?? 1. 缩放逻辑 (Ctrl + 滚轮)
      // ---------------------------------------------------------
@@ -2067,6 +2353,7 @@ void TiledGraphicsView::wheelEvent(QWheelEvent* event) {
     // 2. 滚动逻辑 (修复 Shift 支持)
     int delta = event->angleDelta().y();
     if (delta == 0) return;
+    markNavigationActivity();
 	// 滚轮没有“松开”事件，每次滚动都重新计时；最后一次事件后再切回高清图。
 	m_isFastScrolling = true;
 	if (m_navigationSettleTimer != nullptr) m_navigationSettleTimer->start();
@@ -2120,6 +2407,7 @@ void TiledGraphicsView::wheelEvent(QWheelEvent* event) {
 void TiledGraphicsView::keyPressEvent(QKeyEvent* event) {
     // 数据库连续浏览使用按视口调度的加载策略。
     if (usesPriorityTiles()) return databaseKeyPressEvent(event);
+    ViewPerformanceScope performanceScope(m_viewPerformanceRecorder, QStringLiteral("view_key_handler"));
 
     // 如果外部禁用了导航（比如正在输入文字，或处于编辑模式），直接透传给父?
     if (!m_enableKeyNav) {
@@ -2133,6 +2421,7 @@ void TiledGraphicsView::keyPressEvent(QKeyEvent* event) {
 		|| event->key() == Qt::Key_Left || event->key() == Qt::Key_Right;
 	if (isNavigationKey)
 	{
+        markNavigationActivity();
 		// A normal held W/A/S/D key is just as much a fast browse as Shift.
 		// Restarting this timer on every auto-repeat prevents full JPEG decodes
 		// from being launched for frames that are already leaving the viewport.
@@ -2529,6 +2818,7 @@ void TiledGraphicsView::mouseReleaseEvent(QMouseEvent* event)
     if (usesPriorityTiles()) return databaseMouseReleaseEvent(event);
     if(m_laneAlignmentEditing && event->button()==Qt::LeftButton){event->accept();return;}
 
+    ViewPerformanceScope performanceScope(m_viewPerformanceRecorder, QStringLiteral("drawing_mouse_release"));
     if (m_isDraggingCurtain && event->button() == Qt::LeftButton) {
         m_isDraggingCurtain = false;
         unsetCursor();
@@ -2782,12 +3072,16 @@ void TiledGraphicsView::setupConnections()
 	connect(m_navigationSettleTimer, &QTimer::timeout, this, [this]()
 	{
 		m_isFastScrolling = false;
+		m_navigationBurst = false;
 		updateVisibleTiles();
 		emitViewCenterChanged();
+		emitUserViewBottomAnchorChanged();
 	});
 
     auto triggerScroll = [this]() {
-		m_debounceTimer->start();
+        m_sequenceScrollDispatchClock.start();
+        m_sequenceNavigationPaintClock.start();
+		if (!m_debounceTimer->isActive()) m_debounceTimer->start();
         };
 
     // 3. 监听滚动条变?
@@ -2795,8 +3089,17 @@ void TiledGraphicsView::setupConnections()
     connect( verticalScrollBar(), &QScrollBar::valueChanged, this, triggerScroll); 
     connect(m_debounceTimer, &QTimer::timeout, this, [this]()
 	{
+        ViewPerformanceScope dispatchScope(m_viewPerformanceRecorder, QStringLiteral("scroll_dispatch"));
+        if (m_viewPerformanceRecorder && m_sequenceScrollDispatchClock.isValid())
+            m_viewPerformanceRecorder->record(QStringLiteral("scroll_debounce_delay"), m_sequenceScrollDispatchClock.elapsed());
+        m_sequenceScrollDispatchClock.invalidate();
 		updateVisibleTiles();
 		emitViewCenterChanged();
+        if (isScrollbarDragging() || m_userScrollbarNavigationPending)
+        {
+            m_userScrollbarNavigationPending = false;
+            emitUserViewBottomAnchorChanged();
+        }
 	});
 
 	auto onSilderReleased = [this]()
@@ -2804,9 +3107,19 @@ void TiledGraphicsView::setupConnections()
         if (m_asyncRoadNavigation) { m_navigationGesture = false; m_navigationIdleTimer.start(); }
 		m_debounceTimer->start();
 		if (m_navigationSettleTimer != nullptr) m_navigationSettleTimer->start();
+        if (m_contentMode == ContentMode::VirtualSequence) updateVisibleTiles();
+        m_userScrollbarNavigationPending = false;
+        emitUserViewBottomAnchorChanged();
 	};
 	connect(horizontalScrollBar(), &QScrollBar::sliderReleased, this, onSilderReleased);
 	connect(verticalScrollBar(), &QScrollBar::sliderReleased, this, onSilderReleased);
+    auto scrollbarAction = [this](int)
+    {
+        m_userScrollbarNavigationPending = true;
+        m_debounceTimer->start();
+    };
+    connect(horizontalScrollBar(), &QScrollBar::actionTriggered, this, scrollbarAction);
+    connect(verticalScrollBar(), &QScrollBar::actionTriggered, this, scrollbarAction);
 	connect(horizontalScrollBar(), &QScrollBar::sliderPressed, this, [this]()
 	{
 		m_isFastScrolling = true;
@@ -2880,6 +3193,12 @@ void TiledGraphicsView::emitViewCenterChanged()
 
 void TiledGraphicsView::emitUserViewBottomAnchorChanged()
 {
+    if (m_sequenceLinkedPreview)
+    {
+        m_sequenceLinkedPreview = false;
+        m_sequenceScheduleAnchorValid = false;
+        updateVisibleTiles();
+    }
 	// 这条线只表示“用户真的在浏览”，上层拿它?2D/3D 联动，避免程序定位后自己打回自己?
 	emit sigUserViewBottomAnchorChanged(currentBottomAnchor());
 }
@@ -2888,6 +3207,8 @@ void TiledGraphicsView::updateVisibleTiles()
 {
     // 数据库连续浏览使用按视口调度的加载策略。
     if (usesPriorityTiles()) return databaseUpdateVisibleTiles();
+    if (m_browseSuspended) return;
+    ViewPerformanceScope performanceScope(m_viewPerformanceRecorder, QStringLiteral("image_schedule"));
 	
 	QElapsedTimer timer;
 	timer.start();
@@ -2915,9 +3236,8 @@ void TiledGraphicsView::updateVisibleTiles()
 			// requested the same frames again, causing duplicate HDD reads and
 			// making the cache progressively less useful.  Rotate only after half
 			// a viewport (or a quality-mode change).
-			m_sequenceDecodePool.clear();
+			cancelQueuedSequenceRequests();
 			++m_sequenceRequestSerial;
-			m_sequencePendingRequests.clear();
 			m_sequenceScheduleAnchorVisibleRect = visibleSceneRect;
 			m_sequenceScheduleAnchorValid = true;
 			m_sequenceScheduleAnchorHighResolution = highResolution;
@@ -2946,10 +3266,9 @@ void TiledGraphicsView::updateVisibleTiles()
 		m_sequenceLastVisibleCenter = visibleCenter;
 		m_sequenceLastVisibleCenterValid = true;
 
-		requestSequenceRange(visibleSceneRect, highResolution, 3);
 		qreal beforeScreens = qMax(0, m_sequenceOptions.prefetchBackwardScreens);
 		qreal afterScreens = qMax(0, m_sequenceOptions.prefetchForwardScreens);
-		// 快速浏览缓冲区统一预取缩略图；不支持缩略图的数据源才预取原图。
+		// 文件图片预取高清；Pack 仍采用原有预览策略。
 		if (isReverseLayout(m_orientation)) qSwap(beforeScreens, afterScreens);
 
 		// 根据最近一次实际滚动方向把更多预算放到即将进入视口的一侧。
@@ -2971,7 +3290,25 @@ void TiledGraphicsView::updateVisibleTiles()
 			prefetch.adjust(0.0, -visibleSceneRect.height() * beforeScreens, 0.0, visibleSceneRect.height() * afterScreens);
 		else
 			prefetch.adjust(-visibleSceneRect.width() * beforeScreens, 0.0, visibleSceneRect.width() * afterScreens, 0.0);
-		requestSequenceRange(prefetch, !sequenceUsesThumbnailPreview(), 1);
+        m_sequenceWantedRect = prefetch;
+        m_sequencePlannedFullFrames.clear();
+        m_sequenceFullRequestBudget = m_sequenceFullCache.memoryLimitBytes();
+        requestSequenceRange(visibleSceneRect, highResolution, 10);
+        const bool fileHighResolution = m_sequenceSource->requiresFullResolutionWhenIdle() && highResolution;
+        if (fileHighResolution)
+        {
+            // 列表已明确下一处目标时，中心帧先于普通道路邻图预取。
+            for (int i = 0; i < qMin(3, m_sequencePrefetchOrder.size()); ++i)
+                requestSequenceImage(m_sequencePrefetchOrder.at(i), true, 8);
+            QRectF nearRect = visibleSceneRect;
+            if (isVerticalLayout(m_orientation))
+                nearRect.adjust(0.0, -visibleSceneRect.height(), 0.0, visibleSceneRect.height());
+            else nearRect.adjust(-visibleSceneRect.width(), 0.0, visibleSceneRect.width(), 0.0);
+            requestSequenceRange(nearRect, true, 6);
+            for (int sourceIndex : m_sequencePrefetchOrder)
+                requestSequenceImage(sourceIndex, true, 4);
+        }
+        requestSequenceRange(prefetch, fileHighResolution || !sequenceUsesThumbnailPreview(), 1);
 		viewport()->update();
 		return;
 	}
@@ -3425,6 +3762,7 @@ void TiledGraphicsView::mouseDoubleClickEvent(QMouseEvent * event)
 
 QImage TiledGraphicsView::renderVirtualSequenceRegion(const QRectF& sceneRect, ExportQuality quality, bool drawDefects)
 {
+    // 按场景原始范围导出，空区域不分配缓冲。
 	if (sceneRect.isEmpty() || m_sequenceModel.isNull() || m_sequenceSource.isNull()) return QImage();
 	const QSize targetSize(qCeil(sceneRect.width()), qCeil(sceneRect.height()));
 	if (targetSize.width() <= 0 || targetSize.height() <= 0) return QImage();
@@ -3442,7 +3780,7 @@ QImage TiledGraphicsView::renderVirtualSequenceRegion(const QRectF& sceneRect, E
 			const int sourceIndex = m_sequenceModel->sourceIndexForVisualIndex(visual);
 			const QRectF frameRect = m_sequenceModel->frameRect(sourceIndex);
 			if (!sceneRect.intersects(frameRect)) continue;
-			QImage image = quality == Export_Thumbnail
+			QImage image = quality == Export_Thumbnail && m_thumbnailPreviewEnabled
 				? m_sequenceSource->decodeThumbnail(static_cast<quint64>(sourceIndex), QSize(m_sequenceOptions.thumbnailMaxEdge, m_sequenceOptions.thumbnailMaxEdge))
 				: m_sequenceSource->decodeFullImage(static_cast<quint64>(sourceIndex));
 			if (image.isNull()) continue;
@@ -3554,6 +3892,7 @@ QImage TiledGraphicsView::renderCachedVirtualSequencePreview(const QRectF& scene
 
 void TiledGraphicsView::setImageAdjustments(const ImageDisplayAdjustments& adjustments)
 {
+    // 限制调节值，避免异常参数影响显示。
 	ImageDisplayAdjustments bounded;
 	bounded.brightness = qBound(-100, adjustments.brightness, 100);
 	bounded.contrast = qBound(0, adjustments.contrast, 200);
@@ -3568,8 +3907,10 @@ void TiledGraphicsView::setImageAdjustments(const ImageDisplayAdjustments& adjus
 		// Brightness is applied during decode. Invalidate only the virtual sequence
 		// generation so stale results cannot overwrite the new brightness setting.
 		++m_sequenceGeneration;
-		m_sequenceDecodePool.clear();
+		cancelQueuedSequenceRequests();
 		m_sequencePendingRequests.clear();
+        m_sequenceRequestStates.clear();
+        m_sequenceScheduleAnchorValid = false;
 		m_sequencePreviewCache.clear();
 		m_sequenceFullCache.clear();
 		updateVisibleTiles();
